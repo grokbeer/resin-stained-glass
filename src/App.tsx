@@ -74,6 +74,7 @@ const DEFAULT_SEG_CONFIG: SegmentationConfig = {
   edgeInfluence: 0.75,
   smoothness: 0.55,
   subjectBias: 0.5,
+  colorVibrancy: 0.55,
   minCellAreaPct: 0.004,
   seed: 1,
 };
@@ -471,7 +472,7 @@ export function App() {
     setActiveBrushColorId(nextPal[0]?.id ?? '');
     if (segments.length > 0) {
       commitSegments(
-        autoColorSegments(segments, nextPal, separateNeighbors, bgColorModeForAuto)
+        autoColorSegments(segments, nextPal, separateNeighbors, bgColorModeForAuto, segConfig.colorVibrancy)
       );
     }
     showToast('Switched resin colour kit and re-matched segments');
@@ -490,7 +491,7 @@ export function App() {
     setPalette(nextPal);
     if (target?.enabled && segments.length > 0) {
       commitSegments(
-        autoColorSegments(segments, nextPal, separateNeighbors, bgColorModeForAuto)
+        autoColorSegments(segments, nextPal, separateNeighbors, bgColorModeForAuto, segConfig.colorVibrancy)
       );
     }
   };
@@ -547,7 +548,13 @@ export function App() {
     setPalette(extracted);
     setActiveBrushColorId(extracted[0].id);
     commitSegments(
-      autoColorSegments(segments, extracted, separateNeighbors, bgColorModeForAuto)
+      autoColorSegments(
+        segments,
+        extracted,
+        separateNeighbors,
+        bgColorModeForAuto,
+        segConfig.colorVibrancy
+      )
     );
     showToast(`Extracted ${extracted.length} custom resin mixes from photo`);
   };
@@ -555,7 +562,13 @@ export function App() {
   const handleAutoColorAll = () => {
     if (segments.length === 0) return;
     commitSegments(
-      autoColorSegments(segments, palette, separateNeighbors, bgColorModeForAuto)
+      autoColorSegments(
+        segments,
+        palette,
+        separateNeighbors,
+        bgColorModeForAuto,
+        segConfig.colorVibrancy
+      )
     );
     showToast('Re-matched all panes to your available resin colours');
   };
@@ -564,7 +577,13 @@ export function App() {
     setSeparateNeighbors(val);
     if (segments.length > 0) {
       commitSegments(
-        autoColorSegments(segments, palette, val, bgColorModeForAuto)
+        autoColorSegments(
+          segments,
+          palette,
+          val,
+          bgColorModeForAuto,
+          segConfig.colorVibrancy
+        )
       );
     }
   };
@@ -729,6 +748,7 @@ export function App() {
                 activePresetId={activePresetId}
                 activeBrushColorId={activeBrushColorId}
                 separateNeighbors={separateNeighbors}
+                colorVibrancy={segConfig.colorVibrancy}
                 analysis={analysis}
                 highlightedColorId={highlightedColorId}
                 onSelectPreset={handleSelectPreset}
@@ -743,6 +763,9 @@ export function App() {
                 onExtractPhotoPalette={handleExtractPhotoPalette}
                 onAutoColorAll={handleAutoColorAll}
                 onToggleSeparateNeighbors={handleToggleSeparateNeighbors}
+                onColorVibrancyChange={(v) => {
+                  setSegConfig((prev) => ({ ...prev, colorVibrancy: v }));
+                }}
                 onHighlightColor={setHighlightedColorId}
                 onSwapColorGlobally={handleSwapColorGlobally}
               />

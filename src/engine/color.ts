@@ -320,23 +320,67 @@ export function suggestColorsForSegment(
 }
 
 /**
+ * Compute stained-glass-enhanced CIELAB values for a list of segments:
+ * Gently stretches overcast/flat photo contrast (L*) and boosts subtle natural hues (a*, b*)
+ * so green eyes, blush inner ears, warm caramel fur, and dark noses map to lively resin dyes
+ * instead of collapsing into dull grey-brown midtones.
+ */
+function computeEnhancedSegmentLabs(
+  segments: Segment[],
+  vibrancy: number
+): Map<number, Lab> {
+  const map = new Map<number, Lab>();
+  if (segments.length === 0) return map;
+
+  if (vibrancy <= 0.01) {
+    for (const s of segments) map.set(s.id, s.photoLab);
+    return map;
+  }
+
+  // Compute lightness distribution across foreground (or all segments if uniform)
+  const fgSegs = segments.filter((s) => s.role === 'foreground');
+  const refSegs = fgSegs.length >= 4 ? fgSegs : segments;
+  const ls = refSegs.map((s) => s.photoLab.l).sort((a, b) => a - b);
+  const pLow = ls[Math.floor(ls.length * 0.06)] ?? 15;
+  const pHigh = ls[Math.min(ls.length - 1, Math.floor(ls.length * 0.94))] ?? 85;
+  const span = Math.max(24, pHigh - pLow);
+
+  const lBlend = vibrancy * 0.62;
+  const chromaScale = 1 + vibrancy * 0.72;
+
+  for (const s of segments) {
+    const stretchedL = Math.max(
+      8,
+      Math.min(94, ((s.photoLab.l - pLow) / span) * 76 + 12)
+    );
+    const l = s.photoLab.l * (1 - lBlend) + stretchedL * lBlend;
+    const a = s.photoLab.a * chromaScale;
+    const b = s.photoLab.b * chromaScale;
+    map.set(s.id, { l, a, b });
+  }
+  return map;
+}
+
+/**
  * Auto-assign available resin colours to all segments.
- * Respects `backgroundColorMode` for background panes in Hybrid Subject+Background mode:
+ * Respects `backgroundColorMode` and `colorVibrancy` (stained-glass tone & hue clarity):
  * - 'photo': faithfully matches photo background colours
- * - 'contrast': picks 2-3 luminous contrasting colours from the available shelf so the subject pops!
+ * - 'contrast': picks a cohesive 3-tone luminous glass family from the available shelf that pops against the subject
  * - 'light': picks the 2-3 lightest available colours for a classic bright suncatcher backdrop
  */
 export function autoColorSegments(
   segments: Segment[],
   palette: ResinColor[],
   separateNeighbors: boolean,
-  backgroundColorMode: BackgroundColorMode = 'photo'
+  backgroundColorMode: BackgroundColorMode = 'photo',
+  colorVibrancy = 0.55
 ): Segment[] {
   const enabled = palette.filter((c) => c.enabled);
   const candidates = enabled.length > 0 ? enabled : palette;
   if (candidates.length === 0) return segments;
 
-  // Determine foreground average Lab so 'contrast' backdrop chooses hues that make the subject pop!
+  const targetLabs = computeEnhancedSegmentLabs(segments, colorVibrancy);
+
   const fgSegs = segments.filter((s) => s.role === 'foreground');
   const bgSegs = segments.filter((s) => s.role === 'background');
 
@@ -347,31 +391,31 @@ export function autoColorSegments(
         .sort((a, b) => b.lab.l - a.lab.l)
         .slice(0, Math.min(3, candidates.length));
     } else if (backgroundColorMode === 'contrast') {
-      // Compute area-weighted foreground mean Lab & primary used foreground colors
       let fgL = 50,
         fgA = 0,
         fgB = 0,
         fgW = 0;
       const fgPrimaryIds = new Set<string>();
       for (const fs of fgSegs) {
-        fgL += fs.photoLab.l * fs.areaNorm;
-        fgA += fs.photoLab.a * fs.areaNorm;
-        fgB += fs.photoLab.b * fs.areaNorm;
+        const tLab = targetLabs.get(fs.id) ?? fs.photoLab;
+        fgL += tLab.l * fs.areaNorm;
+        fgA += tLab.a * fs.areaNorm;
+        fgB += tLab.b * fs.areaNorm;
         fgW += fs.areaNorm;
-        fgPrimaryIds.add(findClosestColor(fs.photoLab, candidates).id);
+        fgPrimaryIds.add(findClosestColor(tLab, candidates).id);
       }
       const meanFgLab: Lab =
         fgW > 0 ? { l: fgL / fgW, a: fgA / fgW, b: fgB / fgW } : { l: 50, a: 0, b: 0 };
 
-      // Score available colours by contrast from foreground + prefer luminous chromatic stained glass
+      // Prefer luminous, chromatic stained-glass colours contrasting against the subject
       const scoredBg = candidates
         .map((clr) => {
           const distFromFg = deltaE(clr.lab, meanFgLab);
           const chroma = Math.hypot(clr.lab.a, clr.lab.b);
-          const chromaBonus = Math.min(22, chroma * 0.55);
-          const unusedBonus = fgPrimaryIds.has(clr.id) ? -6 : 16;
-          const luminosityBonus = clr.lab.l >= 42 && clr.lab.l <= 88 ? 10 : -10;
-          const finishBonus = clr.finish === 'opaque' ? -18 : 8;
+          const chromaBonus = Math.min(26, chroma * 0.65);
+          const unusedBonus = fgPrimaryIds.has(clr.id) ? -8 : 16;
+          const luminosityBonus = clr.lab.l >= 44 && clr.lab.l <= 88 ? 12 : -12;
+          const finishBonus = clr.finish === 'opaque' ? -20 : 10;
           return {
             clr,
             score:
@@ -384,16 +428,20 @@ export function autoColorSegments(
         })
         .sort((a, b) => b.score - a.score);
 
-      // Build a cohesive 3-colour stained-glass backdrop family:
-      // 1) Best contrasting luminous hero glass
-      // 2) Its closest harmonious luminous neighbour (analogous tone!)
-      // 3) The lightest translucent/clear highlight on the shelf
       const heroBg = scoredBg[0]?.clr ?? candidates[0];
       const harmoniousSecond = candidates
         .filter((c) => c.id !== heroBg.id && c.finish !== 'opaque')
         .sort((a, b) => {
-          const dA = deltaE(a.lab, heroBg.lab) - deltaE(a.lab, meanFgLab) * 0.35;
-          const dB = deltaE(b.lab, heroBg.lab) - deltaE(b.lab, meanFgLab) * 0.35;
+          const cA = Math.hypot(a.lab.a, a.lab.b);
+          const cB = Math.hypot(b.lab.a, b.lab.b);
+          const dA =
+            deltaE(a.lab, heroBg.lab) -
+            deltaE(a.lab, meanFgLab) * 0.35 -
+            Math.min(12, cA * 0.3);
+          const dB =
+            deltaE(b.lab, heroBg.lab) -
+            deltaE(b.lab, meanFgLab) * 0.35 -
+            Math.min(12, cB * 0.3);
           return dA - dB;
         })[0];
       const lightAccent = [...candidates]
@@ -410,22 +458,23 @@ export function autoColorSegments(
   const rankedBySeg = new Map<number, Array<{ color: ResinColor; dE: number }>>();
 
   for (const seg of segments) {
+    const tLab = targetLabs.get(seg.id) ?? seg.photoLab;
     const pool =
       seg.role === 'background' && backgroundColorMode !== 'photo'
         ? bgPool
         : candidates;
 
     const ranked = pool
-      .map((color) => ({ color, dE: deltaE(seg.photoLab, color.lab) }))
+      .map((color) => ({ color, dE: deltaE(tLab, color.lab) }))
       .sort((a, b) => a.dE - b.dE);
 
     rankedBySeg.set(seg.id, ranked);
 
     if (seg.role === 'background' && backgroundColorMode !== 'photo' && pool.length >= 2) {
-      // Smooth harmonious variation across geometric panes using lightness + gentle spatial rhythm
+      // Clean geometric rhythm alternating across the 3 cathedral backdrop tones
       const idx =
         Math.abs(
-          Math.round(seg.photoLab.l * 0.05 + seg.centroid[0] * 4 + seg.centroid[1] * 4)
+          Math.round(seg.centroid[0] * 5.2 + seg.centroid[1] * 4.7)
         ) % pool.length;
       assigned.set(seg.id, pool[idx].id);
     } else {
@@ -433,8 +482,9 @@ export function autoColorSegments(
     }
   }
 
-  if (separateNeighbors && candidates.length >= 2) {
-    // Process foreground first (keep focal features truest!), then background
+  // Always separate adjacent background panes cleanly in Contrast / Light modes,
+  // and gently separate matching neighbors when `separateNeighbors` is enabled
+  if (candidates.length >= 2) {
     const ordered = [...segments].sort((a, b) => {
       const roleA = a.role === 'foreground' ? 1 : 0;
       const roleB = b.role === 'foreground' ? 1 : 0;
@@ -457,15 +507,15 @@ export function autoColorSegments(
         }
       }
 
-      if (usedByNeighbors.has(currentId)) {
+      const isContrastBg =
+        seg.role === 'background' && backgroundColorMode !== 'photo';
+
+      if (usedByNeighbors.has(currentId) && (separateNeighbors || isContrastBg)) {
         if (seg.role === 'foreground') {
-          // Foreground must stay strictly faithful to the photo!
-          // Only allow switching to a very close, same-family tone (never jumping brown fur to blue/pink!)
           const maxShift = seg.salience && seg.salience > 0.75 ? 4 : 7.5;
           const alt = ranked.find((item) => {
             if (usedByNeighbors.has(item.color.id)) return false;
             if (item.dE > bestDe + maxShift) return false;
-            // Ensure chroma/hue similarity against the true photo colour (prevent neutral->blue/pink leaps)
             const chromaDiff = Math.hypot(
               item.color.lab.a - bestColor.lab.a,
               item.color.lab.b - bestColor.lab.b
@@ -476,13 +526,16 @@ export function autoColorSegments(
             assigned.set(seg.id, alt.color.id);
           }
         } else {
-          const maxShift = backgroundColorMode !== 'photo' ? 999 : 18;
-          const alt = ranked.find(
-            (item) =>
-              !usedByNeighbors.has(item.color.id) && item.dE <= bestDe + maxShift
-          );
+          const pool = isContrastBg ? bgPool : candidates;
+          const alt = isContrastBg
+            ? pool.find((c) => !usedByNeighbors.has(c.id))
+            : ranked.find(
+                (item) =>
+                  !usedByNeighbors.has(item.color.id) &&
+                  item.dE <= bestDe + 18
+              )?.color;
           if (alt) {
-            assigned.set(seg.id, alt.color.id);
+            assigned.set(seg.id, alt.id);
           }
         }
       }

@@ -28,14 +28,14 @@ export interface RolePolygon {
 }
 
 /**
- * Fast edge-preserving bilateral filter on working photo pixels.
- * Melts fine photographic fur/grain noise into painterly colour planes
- * while keeping crisp boundaries around eyes, nose, ears, and markings!
+ * Fast Edge-Preserving Kuwahara Painterly Filter in CIELAB space.
+ * Unlike Gaussian/mild blur, Kuwahara chooses the lowest-variance quadrant around each pixel,
+ * melting fine fur/feather grain into flat, bold, stained-glass colour planes while keeping
+ * razor-sharp anatomical boundaries around eyes, nose, inner ears, chin, and stripes!
  */
-function bilateralSmoothLab(
+function kuwaharaPainterlyLab(
   photo: AnalyzedPhoto,
-  radius: number,
-  sigmaColor: number
+  radius: number
 ): { L: Float32Array; A: Float32Array; B: Float32Array } {
   const { workWidth: w, workHeight: h, pixels } = photo;
   const n = w * h;
@@ -55,53 +55,81 @@ function bilateralSmoothLab(
   let curA = rawA;
   let curB = rawB;
 
-  const invTwoSigmaC2 = 1 / (2 * sigmaColor * sigmaColor);
-  const invTwoSigmaS2 = 1 / (2 * Math.max(1, radius * 0.85) ** 2);
+  const r = Math.max(1, radius);
+  const quads: Array<[number, number, number, number]> = [
+    [-r, 0, -r, 0],
+    [0, r, -r, 0],
+    [-r, 0, 0, r],
+    [0, r, 0, r],
+  ];
 
-  // Single crisp edge-preserving pass melts fur micro-noise while keeping eyes/nose/ears razor sharp
+  // Single crisp Kuwahara pass melts fur texture into painterly planes without swallowing narrow irises/eyes
   for (let pass = 0; pass < 1; pass++) {
     const nextL = new Float32Array(n);
     const nextA = new Float32Array(n);
     const nextB = new Float32Array(n);
 
     for (let y = 0; y < h; y++) {
-      const y0 = Math.max(0, y - radius);
-      const y1 = Math.min(h - 1, y + radius);
       for (let x = 0; x < w; x++) {
-        const idx = y * w + x;
-        const cL = curL[idx];
-        const cA = curA[idx];
-        const cB = curB[idx];
+        let bestVar = Infinity;
+        let bestL = curL[y * w + x];
+        let bestA = curA[y * w + x];
+        let bestB = curB[y * w + x];
 
-        let sL = 0;
-        let sA = 0;
-        let sB = 0;
-        let sW = 0;
+        for (let q = 0; q < 4; q++) {
+          const [dx0, dx1, dy0, dy1] = quads[q];
+          let sL = 0,
+            sA = 0,
+            sB = 0,
+            sL2 = 0,
+            sA2 = 0,
+            sB2 = 0,
+            cnt = 0;
 
-        const x0 = Math.max(0, x - radius);
-        const x1 = Math.min(w - 1, x + radius);
+          const yStart = Math.max(0, y + dy0);
+          const yEnd = Math.min(h - 1, y + dy1);
+          const xStart = Math.max(0, x + dx0);
+          const xEnd = Math.min(w - 1, x + dx1);
 
-        for (let ny = y0; ny <= y1; ny++) {
-          const dy2 = (ny - y) * (ny - y);
-          const row = ny * w;
-          for (let nx = x0; nx <= x1; nx++) {
-            const nIdx = row + nx;
-            const dx2 = (nx - x) * (nx - x);
-            const dL = curL[nIdx] - cL;
-            const dA = curA[nIdx] - cA;
-            const dB = curB[nIdx] - cB;
-            const dC2 = dL * dL + dA * dA + dB * dB;
-            const wgt = Math.exp(-(dx2 + dy2) * invTwoSigmaS2 - dC2 * invTwoSigmaC2);
-            sL += curL[nIdx] * wgt;
-            sA += curA[nIdx] * wgt;
-            sB += curB[nIdx] * wgt;
-            sW += wgt;
+          for (let ny = yStart; ny <= yEnd; ny++) {
+            const row = ny * w;
+            for (let nx = xStart; nx <= xEnd; nx++) {
+              const idx = row + nx;
+              const lv = curL[idx];
+              const av = curA[idx];
+              const bv = curB[idx];
+              sL += lv;
+              sA += av;
+              sB += bv;
+              sL2 += lv * lv;
+              sA2 += av * av;
+              sB2 += bv * bv;
+              cnt++;
+            }
+          }
+
+          if (cnt > 0) {
+            const mL = sL / cnt;
+            const mA = sA / cnt;
+            const mB = sB / cnt;
+            const v =
+              sL2 / cnt -
+              mL * mL +
+              (sA2 / cnt - mA * mA) * 1.4 +
+              (sB2 / cnt - mB * mB) * 1.4;
+            if (v < bestVar) {
+              bestVar = v;
+              bestL = mL;
+              bestA = mA;
+              bestB = mB;
+            }
           }
         }
 
-        nextL[idx] = sL / sW;
-        nextA[idx] = sA / sW;
-        nextB[idx] = sB / sW;
+        const outIdx = y * w + x;
+        nextL[outIdx] = bestL;
+        nextA[outIdx] = bestA;
+        nextB[outIdx] = bestB;
       }
     }
 
@@ -114,8 +142,8 @@ function bilateralSmoothLab(
 }
 
 /**
- * Connected-component cleanup inside foreground mask that protects small high-contrast
- * focal features (like eyes, pupils, nose, white chin, inner ears) from getting swallowed!
+ * Connected-component cleanup inside foreground mask that eliminates tiny slivers
+ * while protecting high-contrast focal features (eyes, dark nose, inner ears, highlights).
  */
 function cleanupForegroundLabels(
   labels: Int32Array,
@@ -128,8 +156,8 @@ function cleanupForegroundLabels(
   minPixels: number
 ): { labels: Int32Array; salienceByLabel: Map<number, number> } {
   const n = w * h;
-  const comp = new Int32Array(n).fill(0); // 0 = background
-  const compSizes: number[] = [0]; // index 0 unused
+  const comp = new Int32Array(n).fill(0);
+  const compSizes: number[] = [0];
   const compL: number[] = [0];
   const compA: number[] = [0];
   const compB: number[] = [0];
@@ -179,7 +207,6 @@ function cleanupForegroundLabels(
     compB.push(sB / qt);
   }
 
-  // Gather pixel indices for small components & compute contrast against foreground neighbors
   const remap = new Int32Array(nextId);
   for (let i = 0; i < nextId; i++) remap[i] = i;
   const findRoot = (a: number): number => {
@@ -238,7 +265,6 @@ function cleanupForegroundLabels(
 
     if (fgNeighbors.size === 0) continue;
 
-    // Pick closest-colour foreground neighbor and check contrast
     let bestN = -1;
     let bestDe = Infinity;
     for (const nc of fgNeighbors.keys()) {
@@ -252,10 +278,11 @@ function cleanupForegroundLabels(
       }
     }
 
-    // Protect high-contrast focal features (like eyes or dark nose: deltaE > 17) down to a tiny floor!
-    const effectiveMinPx = bestDe > 17 ? Math.max(8, Math.round(minPixels * 0.28)) : minPixels;
+    // Protect distinct focal features (eyes, dark nose, bright highlight) down to a tiny floor
+    const effectiveMinPx =
+      bestDe > 15 ? Math.max(10, Math.round(minPixels * 0.25)) : minPixels;
     if (sz >= effectiveMinPx) {
-      if (bestDe > 17) highContrastProtected.add(root);
+      if (bestDe > 15) highContrastProtected.add(root);
       continue;
     }
 
@@ -272,7 +299,9 @@ function cleanupForegroundLabels(
     }
   }
 
-  // Re-index cleanly 1..M (0 remains background)
+  // Morphological 3x3 majority smoothing pass strictly on internal foreground boundaries
+  // Removes jagged 1-pixel teeth between internal panes before tracing sweeping Tiffany curves!
+  const relabeled = new Int32Array(n);
   const finalMap = new Int32Array(nextId).fill(0);
   const salienceByLabel = new Map<number, number>();
   let finalNext = 1;
@@ -283,16 +312,44 @@ function cleanupForegroundLabels(
       finalMap[r] = finalNext++;
       salienceByLabel.set(finalMap[r], highContrastProtected.has(r) ? 0.95 : 0.35);
     }
-    comp[i] = finalMap[r];
+    relabeled[i] = finalMap[r];
   }
 
-  return { labels: comp, salienceByLabel };
+  const cleanInternal = new Int32Array(relabeled);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y * w + x;
+      if (relabeled[idx] === 0) continue;
+      // Don't erode protected tiny focal features (eyes/pupils)
+      if ((salienceByLabel.get(relabeled[idx]) ?? 0) > 0.8) continue;
+      const counts = new Map<number, number>();
+      let bestL = relabeled[idx];
+      let bestC = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const l = relabeled[(y + dy) * w + (x + dx)];
+          if (l === 0) continue;
+          const c = (counts.get(l) ?? 0) + 1;
+          counts.set(l, c);
+          if (c > bestC) {
+            bestC = c;
+            bestL = l;
+          }
+        }
+      }
+      if (bestC >= 5) cleanInternal[idx] = bestL;
+    }
+  }
+
+  return { labels: cleanInternal, salienceByLabel };
 }
 
 /**
- * Generate smooth, curved, feature-preserving stained-glass panes STRICTLY INSIDE
- * the foreground subject mask, guided by both bilateral-smoothed photo features AND
- * the user's available resin colour palette!
+ * Generate flowing, bold, curved stained-glass panes STRICTLY INSIDE the foreground subject:
+ * 1. Kuwahara painterly filtering (flat colour zones + razor-sharp eyes, nose, chin, inner ears)
+ * 2. Focal-feature peak seeding so eyes, pupils, nose, and highlights get dedicated panes
+ * 3. High-compactness flowing SLIC (eliminates wiggly camouflage amoeba shapes!)
+ * 4. Generous Douglas-Peucker + 2-pass Chaikin smoothing for classic sweeping Tiffany arcs
  */
 function generateCurvedForeground(
   photo: AnalyzedPhoto,
@@ -304,38 +361,55 @@ function generateCurvedForeground(
   const { mask } = subjectMask;
   const n = w * h;
 
-  // 1. Bilateral smooth to turn fine texture into bold stained-glass tones while keeping eyes/nose sharp
-  const smoothRadius = 2;
-  const sigmaColor = 14 + config.smoothness * 12;
-  const { L, A, B } = bilateralSmoothLab(photo, smoothRadius, sigmaColor);
+  // 1. Edge-preserving Kuwahara painterly filter melts noisy fur into clean stained-glass planes
+  const kuwaharaR = config.smoothness >= 0.4 ? 2 : 1;
+  const { L, A, B } = kuwaharaPainterlyLab(photo, kuwaharaR);
 
-  // 2. Blend bilateral Lab with nearest enabled available resin colour so cuts align with actual resin colour transitions!
+  // 2. Compute vibrant boosted Lab strictly inside foreground for sharper colour-zone clustering
+  const vibrancy = config.colorVibrancy ?? 0.55;
+  const chromaGain = 1 + vibrancy * 0.65;
+
+  // Compute foreground L* 5th-95th percentiles for gentle contrast normalization
+  const fgLs: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (mask[i] === 1) fgLs.push(L[i]);
+  }
+  if (fgLs.length < 24) {
+    return { fgPolys: [], subjectSilhouette: [] };
+  }
+  fgLs.sort((a, b) => a - b);
+  const pLow = fgLs[Math.floor(fgLs.length * 0.04)];
+  const pHigh = fgLs[Math.floor(fgLs.length * 0.96)];
+  const lSpan = Math.max(25, pHigh - pLow);
+
   const effL = new Float32Array(n);
   const effA = new Float32Array(n);
   const effB = new Float32Array(n);
   const enabledPalette = palette.filter((c) => c.enabled);
-  const palBlend = enabledPalette.length >= 3 ? 0.30 : 0.14;
+  const palBlend = enabledPalette.length >= 3 ? 0.28 : 0.12;
 
-  let fgPixelCount = 0;
   for (let i = 0; i < n; i++) {
     if (mask[i] === 0) continue;
-    fgPixelCount++;
+    // Gentle tone expansion + chroma boost so green eyes, blush ears, and dark noses stand out cleanly
+    const normL = ((L[i] - pLow) / lSpan) * 76 + 12;
+    const adjL = L[i] * (1 - vibrancy * 0.55) + Math.max(4, Math.min(96, normL)) * (vibrancy * 0.55);
+    const adjA = A[i] * chromaGain;
+    const adjB = B[i] * chromaGain;
+
     const closest = findClosestColor(
-      { l: L[i], a: A[i], b: B[i] },
+      { l: adjL, a: adjA, b: adjB },
       enabledPalette.length > 0 ? enabledPalette : palette
     );
-    effL[i] = L[i] * (1 - palBlend) + closest.lab.l * palBlend;
-    effA[i] = A[i] * (1 - palBlend) + closest.lab.a * palBlend;
-    effB[i] = B[i] * (1 - palBlend) + closest.lab.b * palBlend;
+    effL[i] = adjL * (1 - palBlend) + closest.lab.l * palBlend;
+    effA[i] = adjA * (1 - palBlend) + closest.lab.a * palBlend;
+    effB[i] = adjB * (1 - palBlend) + closest.lab.b * palBlend;
   }
 
-  if (fgPixelCount < 24) {
-    return { fgPolys: [], subjectSilhouette: [] };
-  }
+  const fgPixelCount = fgLs.length;
 
-  // 3. Compute local contrast salience inside foreground to guarantee eyes, nose, inner ears get seeds!
+  // 3. Local focal-feature salience inside foreground (detects green eyes, dark nose, cream chin, blush ears)
   const localContrast = new Float32Array(n);
-  const winR = Math.max(5, Math.round(Math.min(w, h) * 0.05));
+  const winR = Math.max(6, Math.round(Math.min(w, h) * 0.055));
   for (let y = 0; y < h; y += 2) {
     for (let x = 0; x < w; x += 2) {
       const idx = y * w + x;
@@ -352,27 +426,29 @@ function generateCurvedForeground(
         for (let nx = x0; nx <= x1; nx += 3) {
           const ni = ny * w + nx;
           if (mask[ni] === 0) continue;
-          sL += L[ni];
-          sA += A[ni];
-          sB += B[ni];
+          sL += effL[ni];
+          sA += effA[ni];
+          sB += effB[ni];
           cnt++;
         }
       }
       if (cnt > 2) {
-        const dL = L[idx] - sL / cnt;
-        const dA = A[idx] - sA / cnt;
-        const dB = B[idx] - sB / cnt;
-        // Boost hue/chroma contrast (e.g., green cat eyes inside warm brown fur) and dark focal features (pupils/nose)
-        const mag = Math.sqrt(dL * dL + (dA * 1.45) ** 2 + (dB * 1.45) ** 2);
+        const dL = effL[idx] - sL / cnt;
+        const dA = effA[idx] - sA / cnt;
+        const dB = effB[idx] - sB / cnt;
+        // Strongly reward distinctive hues (green eyes, pink ear) and deep darks (nose/pupil)
+        const darkBonus = effL[idx] < 24 ? 10 : 0;
+        const mag =
+          Math.sqrt(dL * dL + (dA * 1.65) ** 2 + (dB * 1.65) ** 2) + darkBonus;
         localContrast[idx] = mag;
       }
     }
   }
 
-  // Target foreground pane count (~60% of segmentCount goes into detailed subject!)
+  // Target foreground pane count (~52-65% of segmentCount for balanced, bold Tiffany pieces)
   const fgTargetK = Math.max(
-    16,
-    Math.round(config.segmentCount * (0.55 + 0.25 * subjectMask.fgRatio))
+    14,
+    Math.round(config.segmentCount * (0.48 + 0.24 * subjectMask.fgRatio))
   );
   const step = Math.sqrt(fgPixelCount / fgTargetK);
   const rand = mulberry32(config.seed + 109);
@@ -387,16 +463,16 @@ function generateCurvedForeground(
 
   const centers: Center[] = [];
 
-  // 3a. Feature-peak seeds (top ~30% of target panes pinned to eyes/nose/highlights!)
+  // 3a. Feature-peak seeds (top ~30% pinned to eyes, nose, inner ears, highlights)
   const peakTarget = Math.max(4, Math.round(fgTargetK * 0.30));
   const peakCandidates: Array<{ idx: number; score: number }> = [];
   for (let i = 0; i < n; i++) {
-    if (localContrast[i] > 12) {
+    if (localContrast[i] > 14) {
       peakCandidates.push({ idx: i, score: localContrast[i] });
     }
   }
   peakCandidates.sort((a, b) => b.score - a.score);
-  const minPeakDistSq = (step * 0.36) ** 2;
+  const minPeakDistSq = (step * 0.38) ** 2;
 
   for (const cand of peakCandidates) {
     if (centers.length >= peakTarget) break;
@@ -420,13 +496,13 @@ function generateCurvedForeground(
     }
   }
 
-  // 3b. Balanced grid seeds filling the rest of the foreground silhouette smoothly
-  const gridStep = Math.max(4, step * 1.02);
-  const minGridDistSq = (step * 0.45) ** 2;
+  // 3b. Balanced grid seeds filling the remaining subject area with flowing proportions
+  const gridStep = Math.max(5, step * 1.04);
+  const minGridDistSq = (step * 0.48) ** 2;
   for (let y = gridStep * 0.5; y < h; y += gridStep) {
     for (let x = gridStep * 0.5; x < w; x += gridStep) {
-      const gx = Math.min(w - 1, Math.max(0, Math.round(x + (rand() - 0.5) * gridStep * 0.25)));
-      const gy = Math.min(h - 1, Math.max(0, Math.round(y + (rand() - 0.5) * gridStep * 0.25)));
+      const gx = Math.min(w - 1, Math.max(0, Math.round(x + (rand() - 0.5) * gridStep * 0.2)));
+      const gy = Math.min(h - 1, Math.max(0, Math.round(y + (rand() - 0.5) * gridStep * 0.2)));
       const idx = gy * w + gx;
       if (mask[idx] === 0) continue;
 
@@ -450,7 +526,6 @@ function generateCurvedForeground(
   }
 
   if (centers.length === 0) {
-    // Fallback single center inside foreground
     for (let i = 0; i < n; i++) {
       if (mask[i] === 1) {
         centers.push({
@@ -465,12 +540,12 @@ function generateCurvedForeground(
     }
   }
 
-  // 4. Masked SLIC strictly inside foreground pixels
+  // 4. High-compactness Masked SLIC on the Kuwahara painterly planes
+  // Higher compactness (22..38) guarantees clean, flowing Tiffany panes instead of squiggly amoebas!
   const labels = new Int32Array(n).fill(0);
   const dists = new Float32Array(n);
-  // Lower compactness when edgeInfluence is high => tighter adherence to facial features & fur tones
-  const compactness = 26 - config.edgeInfluence * 17; // 9..26
-  const spatialWeight = (compactness / Math.max(3, step)) ** 2;
+  const compactness = 38 - config.edgeInfluence * 16; // 22..38
+  const spatialWeight = (compactness / Math.max(4, step)) ** 2;
   const searchR = Math.ceil(step * 1.65);
 
   for (let iter = 0; iter < 6; iter++) {
@@ -501,7 +576,6 @@ function generateCurvedForeground(
       }
     }
 
-    // Assign any unreached foreground pixels to closest center
     for (let i = 0; i < n; i++) {
       if (mask[i] === 1 && labels[i] === 0) {
         const px = i % w;
@@ -520,7 +594,6 @@ function generateCurvedForeground(
       }
     }
 
-    // Update centers
     const sL = new Float64Array(centers.length);
     const sA = new Float64Array(centers.length);
     const sB = new Float64Array(centers.length);
@@ -551,30 +624,29 @@ function generateCurvedForeground(
     }
   }
 
-  // 5. Contrast-preserving connected component cleanup inside foreground
-  const minPixels = Math.max(14, Math.round((fgPixelCount / fgTargetK) * 0.24));
+  // 5. Contrast-preserving cleanup + internal boundary smoothing
+  const minPixels = Math.max(16, Math.round((fgPixelCount / fgTargetK) * 0.28));
   const cleaned = cleanupForegroundLabels(
     labels,
     mask,
-    L,
-    A,
-    B,
+    effL,
+    effA,
+    effB,
     w,
     h,
     minPixels
   );
 
-  // 6. Trace smooth curved polygons strictly for foreground labels (excluding background 0)
+  // 6. Trace bold, sweeping curved polygons strictly for foreground labels
   const rawFgRings = labelGridToPolygons(
     cleaned.labels,
     w,
     h,
     aspect,
-    Math.max(0.45, config.smoothness),
+    Math.min(1, Math.max(0.55, config.smoothness + 0.15)),
     0
   );
 
-  // Build exact union silhouette of foreground panes so geometric background clips flush against it!
   const subjectSilhouette = unionSegmentRings(rawFgRings);
 
   const fgPolys: RolePolygon[] = rawFgRings.map((rings) => ({
@@ -587,46 +659,49 @@ function generateCurvedForeground(
 }
 
 /**
- * Generate crisp classic geometric stained-glass background patterns
- * (Sunburst Rays, Diamond Lattice, Geometric Shards, Cathedral Brick, Faceted Triangles, Honeycomb)
+ * Generate crisp classic geometric stained-glass background patterns:
+ * - sunburst: Classic cathedral circular halo ring + sweeping radial rays!
+ * - diamond: Bold classic cathedral diamond quarry glass!
+ * - brick, voronoi, delaunay, hex
  */
 function generateRawBackgroundPattern(
   aspect: number,
   bgStyle: BackgroundStyle,
   targetBgCount: number,
   fgCenter: Point2D,
+  fgRatio: number,
   seed: number
 ): Ring2D[][] {
   const count = Math.max(12, targetBgCount);
 
   switch (bgStyle) {
     case 'sunburst': {
-      // Classic Art Nouveau / Tiffany radial sunburst rays + concentric rings behind subject!
+      // Iconic Art Nouveau / Tiffany cathedral halo band + sweeping outer radial rays!
       const [cx, cy] = fgCenter;
-      const maxR = Math.hypot(
-        Math.max(cx, 1 - cx),
-        Math.max(cy, aspect - cy)
-      ) + 0.08;
+      const maxR =
+        Math.hypot(Math.max(cx, 1 - cx), Math.max(cy, aspect - cy)) + 0.1;
 
-      const numRays = Math.max(10, Math.min(28, Math.round(Math.sqrt(count) * 2.6)));
-      const numRings = Math.max(2, Math.min(6, Math.round(count / numRays) + 1));
-      const ringRadii: number[] = [0];
-      for (let r = 1; r <= numRings; r++) {
-        // Slightly denser inner halo, gracefully wider outer rays
-        const t = r / numRings;
-        ringRadii.push(maxR * Math.pow(t, 1.08));
-      }
+      // Estimate subject radius so the circular halo ring frames the subject gracefully!
+      const approxSubjectR = Math.sqrt((fgRatio * aspect) / Math.PI);
+      const innerHaloR = Math.max(0.24, Math.min(maxR * 0.56, approxSubjectR * 1.06));
+      const outerHaloR = Math.min(maxR * 0.72, innerHaloR + 0.085);
+
+      const numRays = Math.max(
+        10,
+        Math.min(20, Math.round(Math.sqrt(count) * 2.15))
+      );
+      const ringRadii = [0, innerHaloR, outerHaloR, maxR];
 
       const polys: Ring2D[][] = [];
-      const angleOffset = (seed % 7) * 0.11;
+      const angleOffset = (seed % 7) * 0.08;
 
-      for (let ri = 0; ri < numRings; ri++) {
+      for (let ri = 0; ri < ringRadii.length - 1; ri++) {
         const r0 = ringRadii[ri];
         const r1 = ringRadii[ri + 1];
         for (let ai = 0; ai < numRays; ai++) {
           const a0 = angleOffset + (ai / numRays) * Math.PI * 2;
           const a1 = angleOffset + ((ai + 1) / numRays) * Math.PI * 2;
-          const arcSteps = 5;
+          const arcSteps = 7;
           const ring: Ring2D = [];
 
           if (r0 < 1e-4) {
@@ -650,11 +725,10 @@ function generateRawBackgroundPattern(
     }
 
     case 'diamond': {
-      // Classic leaded cathedral diamond quarry glass (tilted lozenges)
-      const areaPerDiamond = aspect / (count * 1.15);
-      // Diamond with horizontal diagonal dx and vertical diagonal dy (classic 1 : 1.32 cathedral proportion)
-      const dx = Math.sqrt((areaPerDiamond * 2) / 1.32);
-      const dy = dx * 1.32;
+      // Bold, classic cathedral quarry glass diamonds (~3-5 diamonds tall)
+      const areaPerDiamond = aspect / (count * 0.92);
+      const dx = Math.sqrt((areaPerDiamond * 2) / 1.28);
+      const dy = dx * 1.28;
       const cols = Math.ceil(1 / dx) + 2;
       const rows = Math.ceil(aspect / (dy * 0.5)) + 3;
       const polys: Ring2D[][] = [];
@@ -677,8 +751,7 @@ function generateRawBackgroundPattern(
     }
 
     case 'brick': {
-      // Classic staggered architectural / Victorian stained-glass running-bond rectangles
-      const areaPerBrick = aspect / (count * 1.1);
+      const areaPerBrick = aspect / (count * 1.0);
       const brickH = Math.sqrt(areaPerBrick / 1.75);
       const brickW = brickH * 1.75;
       const rows = Math.ceil(aspect / brickH) + 1;
@@ -706,13 +779,11 @@ function generateRawBackgroundPattern(
     }
 
     case 'voronoi': {
-      // Even, clean relaxed Voronoi geometric shards (pure cathedral geometry)
       const rand = mulberry32(seed + 41);
       let pts: Point2D[] = [];
       for (let i = 0; i < count; i++) {
         pts.push([rand(), rand() * aspect]);
       }
-      // 5 Lloyd relaxation passes for balanced, harmonious leaded-glass polygons
       for (let pass = 0; pass < 5; pass++) {
         const del = Delaunay.from(pts);
         const vor = del.voronoi([0, 0, 1, aspect]);
@@ -751,9 +822,8 @@ function generateRawBackgroundPattern(
     }
 
     case 'delaunay': {
-      // Clean equilateral-inspired geometric triangle lattice with slight artisan jitter
       const rand = mulberry32(seed + 59);
-      const areaPerTri = aspect / (count * 1.15);
+      const areaPerTri = aspect / (count * 1.1);
       const side = Math.sqrt((4 * areaPerTri) / Math.sqrt(3));
       const rowH = (side * Math.sqrt(3)) / 2;
       const cols = Math.ceil(1 / side) + 2;
@@ -764,8 +834,8 @@ function generateRawBackgroundPattern(
         const rowPts: Point2D[] = [];
         const xOff = (r & 1) === 0 ? 0 : side * 0.5;
         for (let c = -1; c <= cols; c++) {
-          const jx = (rand() - 0.5) * side * 0.16;
-          const jy = (rand() - 0.5) * rowH * 0.16;
+          const jx = (rand() - 0.5) * side * 0.14;
+          const jy = (rand() - 0.5) * rowH * 0.14;
           rowPts.push([c * side + xOff + jx, r * rowH + jy]);
         }
         grid.push(rowPts);
@@ -792,7 +862,7 @@ function generateRawBackgroundPattern(
     }
 
     case 'hex': {
-      const areaPerHex = aspect / (count * 1.05);
+      const areaPerHex = aspect / (count * 1.0);
       const R = Math.sqrt(areaPerHex / 2.598076);
       const hexW = Math.sqrt(3) * R;
       const rowStep = 1.5 * R;
@@ -817,11 +887,6 @@ function generateRawBackgroundPattern(
   }
 }
 
-/**
- * Main Hybrid Classic Stained Glass generator:
- * Combines curved, photo-faithful foreground panes with a crisp geometric background
- * clipped cleanly around the subject's continuous silhouette!
- */
 export function generateHybridPolygons(
   photo: AnalyzedPhoto,
   subjectMask: SubjectMaskResult,
@@ -836,11 +901,10 @@ export function generateHybridPolygons(
     palette
   );
 
-  // Target background cell density balanced nicely relative to total segment count
-  const bgAreaFrac = Math.max(0.2, 1 - subjectMask.fgRatio);
+  const bgAreaFrac = Math.max(0.22, 1 - subjectMask.fgRatio);
   const fullGridCount = Math.max(
     18,
-    Math.round((config.segmentCount * 0.52) / bgAreaFrac)
+    Math.round((config.segmentCount * 0.48) / bgAreaFrac)
   );
 
   const rawBgCells = generateRawBackgroundPattern(
@@ -848,10 +912,10 @@ export function generateHybridPolygons(
     config.backgroundStyle,
     fullGridCount,
     subjectMask.fgCenter,
+    subjectMask.fgRatio,
     config.seed
   );
 
-  // Flatten subject silhouette outer rings for Clipper subtraction
   const subjectClipRings: Ring2D[] = [];
   for (const poly of subjectSilhouette) {
     for (const r of poly) {
@@ -864,7 +928,6 @@ export function generateHybridPolygons(
   const bgPolys: RolePolygon[] = [];
 
   for (const cell of rawBgCells) {
-    // 1. Clip geometric cell inside outer frame
     const inFrame = booleanGroups(
       cell.map((r, i) => ensureOrientation(r, i === 0)),
       [orientedFrame],
@@ -872,7 +935,6 @@ export function generateHybridPolygons(
     );
     if (inFrame.length === 0) continue;
 
-    // 2. Subtract foreground subject silhouette so geometric background wraps cleanly around the subject!
     for (const grp of inFrame) {
       const pieceRings = [grp.outer, ...grp.holes];
       const cutGroups =
@@ -897,7 +959,6 @@ export function generateHybridPolygons(
     }
   }
 
-  // Also clip foreground panes cleanly against the outer frame
   const clippedFg: RolePolygon[] = [];
   for (const fp of fgPolys) {
     const inFrame = booleanGroups(

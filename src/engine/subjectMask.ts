@@ -416,36 +416,38 @@ export function computeSubjectMask(
 
   // 4. Initial Background & Foreground color models
   const activeNodes = nodes.filter((nd) => nd.area > 0);
-  const bgSeedNodes = activeNodes.filter(
+  const cornerBgNodes = activeNodes.filter(
     (nd) =>
       nd.hardSeed === -1 ||
       (nd.hardSeed !== 1 &&
         (nd.touchesSideBorder ||
-          (nd.touchesTopCorner &&
-            (nd.cx < 0.26 || nd.cx > 0.74 || nd.sharpness < 0.34))))
+          (nd.touchesTopCorner && (nd.cx < 0.24 || nd.cx > 0.76))))
   );
 
   let bgCenters = clusterLabColors(
-    bgSeedNodes.length >= 4 ? bgSeedNodes : activeNodes.slice(0, 12),
+    cornerBgNodes.length >= 4 ? cornerBgNodes : activeNodes.slice(0, 12),
     6
   );
 
   // Initial saliency score combining colour contrast from borders + focus sharpness + center prior
   const scored = activeNodes.map((nd) => {
     const bgDist = Math.min(1, minLabClusterDist(nd, bgCenters) / 45);
-    const dx = (nd.cx - 0.5) / 0.32;
-    const dy = (nd.cy - 0.54) / 0.38;
+    const dx = (nd.cx - 0.5) / 0.34;
+    const dy = (nd.cy - 0.52) / 0.42;
     const centerPrior = Math.exp(-0.5 * (dx * dx + dy * dy));
-    const isOuterBg =
-      nd.touchesSideBorder ||
-      (nd.touchesTopCorner &&
-        (nd.cx < 0.26 || nd.cx > 0.74 || nd.sharpness < 0.34));
-    const borderPenalty = isOuterBg ? 0.72 : 0;
+    const isOuterSide = nd.touchesSideBorder;
+    const isOuterTopCorner =
+      nd.touchesTopCorner && (nd.cx < 0.24 || nd.cx > 0.76);
+    // Top-center touching background foliage matches corner bg colours closely (bgDist low),
+    // whereas an ear tip touching the top edge differs from corner foliage!
+    const isTopCenterFoliage =
+      nd.touchesTopCorner && !isOuterTopCorner && bgDist < 0.38;
+    const borderPenalty = isOuterSide || isOuterTopCorner ? 0.78 : isTopCenterFoliage ? 0.62 : 0;
     const bottomBlurPenalty =
-      nd.touchesBottomEdge && nd.sharpness < 0.28 ? 0.42 : 0;
+      nd.touchesBottomEdge && nd.sharpness < 0.28 ? 0.44 : 0;
     const score =
-      0.40 * bgDist +
-      0.52 * nd.sharpness +
+      0.42 * bgDist +
+      0.50 * nd.sharpness +
       0.44 * centerPrior -
       borderPenalty -
       bottomBlurPenalty;
@@ -485,6 +487,14 @@ export function computeSubjectMask(
   const biasShift = (subjectBias - 0.5) * 32;
   let spIsFg = new Uint8Array(numSp);
 
+  // Keep top-corner colour clusters separately so foliage touching the top edge (e.g., between ears)
+  // is matched directly against upper background foliage rather than diluted by lower deck/floor colours
+  const topCornerNodes = activeNodes.filter(
+    (nd) => nd.hardSeed !== 1 && nd.cy < 0.28 && (nd.cx < 0.28 || nd.cx > 0.72)
+  );
+  const topCornerCenters =
+    topCornerNodes.length >= 3 ? clusterLabColors(topCornerNodes, 4) : bgCenters;
+
   // 5. Iterative Exact Min-Cut GrabCut (3 iterations)
   const S = numSp;
   const T = numSp + 1;
@@ -505,31 +515,34 @@ export function computeSubjectMask(
 
       const dFg = minLabClusterDist(nd, fgCenters);
       const dBg = minLabClusterDist(nd, bgCenters);
+      const dTopCorner = minLabClusterDist(nd, topCornerCenters);
 
-      const dx = (nd.cx - 0.5) / 0.34;
-      const dy = (nd.cy - 0.54) / 0.42;
+      const dx = (nd.cx - 0.5) / 0.35;
+      const dy = (nd.cy - 0.52) / 0.44;
       const centerPrior = Math.exp(-0.5 * (dx * dx + dy * dy));
 
       // Combine color likelihood + sharpness (focus) + spatial center prior
       let fgAdvantage =
         (dBg - dFg) +
-        (nd.sharpness - 0.24) * 28 +
-        (centerPrior - 0.42) * 24 +
+        (nd.sharpness - 0.23) * 26 +
+        (centerPrior - 0.40) * 22 +
         biasShift;
 
       if (nd.touchesSideBorder) {
-        fgAdvantage -= 42;
+        fgAdvantage -= 45;
       }
-      if (
-        nd.touchesTopCorner &&
-        (nd.cx < 0.24 ||
-          nd.cx > 0.76 ||
-          (nd.sharpness < 0.22 && dBg < dFg + 6))
-      ) {
-        fgAdvantage -= 36;
+      if (nd.touchesTopCorner) {
+        if (nd.cx < 0.24 || nd.cx > 0.76) {
+          fgAdvantage -= 42;
+        } else if (dTopCorner < 22 && dTopCorner < dFg + 8) {
+          fgAdvantage -= 52;
+        }
+      } else if (nd.cy < 0.24 && dTopCorner < 15 && dTopCorner < dFg - 2) {
+        // Upper background foliage tucked between ears/head matching top-corner leaves
+        fgAdvantage -= 32;
       }
       if (nd.touchesBottomEdge && nd.sharpness < 0.24) {
-        fgAdvantage -= 24;
+        fgAdvantage -= 26;
       }
 
       const weight = Math.sqrt(nd.area);
@@ -568,7 +581,6 @@ export function computeSubjectMask(
       }
     }
 
-    // Guard against degenerate empty foreground or background
     if (nextFg.length >= 4 && nextBg.length >= 4) {
       fgCenters = clusterLabColors(nextFg, 6);
       bgCenters = clusterLabColors(nextBg, 6);
@@ -583,7 +595,6 @@ export function computeSubjectMask(
     mask[i] = spIsFg[spLabels[i]];
   }
 
-  // Keep largest foreground component + any component with user FG strokes or >= 25% of largest
   const compId = new Int32Array(n).fill(-1);
   const compAreas: number[] = [];
   const compHasUserFg: boolean[] = [];
@@ -637,7 +648,7 @@ export function computeSubjectMask(
     }
   }
 
-  // Fill interior background holes completely enclosed by foreground (unless user marked them BG!)
+  // Fill interior background holes completely enclosed by foreground (unless user marked them BG)
   const bgVisited = new Uint8Array(n);
   let qh = 0;
   let qt = 0;
@@ -655,7 +666,6 @@ export function computeSubjectMask(
     enqueueBg(y * w);
     enqueueBg(y * w + (w - 1));
   }
-  // Also seed BFS from any user BG stroke so deliberate interior cutouts stay background
   for (let i = 0; i < n; i++) {
     if (nodes[spLabels[i]].hardSeed === -1) enqueueBg(i);
   }
@@ -676,21 +686,28 @@ export function computeSubjectMask(
     }
   }
 
-  // Gentle 3x3 majority smoothing pass to remove 1px jagged notches along fur/feathers
-  const smoothed = new Uint8Array(mask);
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
-      const idx = y * w + x;
-      let sum = 0;
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          sum += mask[(y + dy) * w + (x + dx)];
+  // Multi-pass morphological contour smoothing (5x5 circular majority filter x2)
+  // Melts noisy pixel/fur bumps into a sweeping stained-glass silhouette while preserving pointed ears!
+  for (let pass = 0; pass < 2; pass++) {
+    const smoothed = new Uint8Array(mask);
+    for (let y = 2; y < h - 2; y++) {
+      for (let x = 2; x < w - 2; x++) {
+        let sum = 0;
+        let weightSum = 0;
+        for (let dy = -2; dy <= 2; dy++) {
+          for (let dx = -2; dx <= 2; dx++) {
+            const d2 = dx * dx + dy * dy;
+            if (d2 > 5) continue; // circular radius ~2.2
+            const wt = d2 === 0 ? 3 : d2 <= 2 ? 2 : 1;
+            sum += mask[(y + dy) * w + (x + dx)] * wt;
+            weightSum += wt;
+          }
         }
+        smoothed[y * w + x] = sum * 2 >= weightSum ? 1 : 0;
       }
-      smoothed[idx] = sum >= 5 ? 1 : 0;
     }
+    mask = smoothed;
   }
-  mask = smoothed;
 
   // Compute foreground ratio & visual center
   let fgCount = 0;
@@ -704,7 +721,6 @@ export function computeSubjectMask(
     }
   }
 
-  // Safety fallback if auto-mask collapsed on an abstract uniform image
   if (fgCount < n * 0.04) {
     const cx = w * 0.5;
     const cy = h * 0.5;

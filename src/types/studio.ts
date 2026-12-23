@@ -128,6 +128,7 @@ export interface SegmentationConfig {
   edgeInfluence: number; // 0..1 (how tightly shapes follow photo edges / detail)
   smoothness: number; // 0..1 (boundary smoothing / relaxation)
   subjectBias: number; // 0..1 (foreground mask expansion / tightness)
+  colorVibrancy: number; // 0..1 (stained-glass tone & chroma boost before palette matching)
   minCellAreaPct: number; // 0..0.015 (auto-merge tiny slivers below this % of total area)
   seed: number;
 }

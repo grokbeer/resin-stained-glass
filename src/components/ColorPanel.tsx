@@ -19,6 +19,7 @@ interface ColorPanelProps {
   activePresetId: string;
   activeBrushColorId: string;
   separateNeighbors: boolean;
+  colorVibrancy: number;
   analysis: PrintAnalysis | null;
   highlightedColorId: string | null;
   onSelectPreset: (presetId: string) => void;
@@ -30,6 +31,7 @@ interface ColorPanelProps {
   onExtractPhotoPalette: (count: number) => void;
   onAutoColorAll: () => void;
   onToggleSeparateNeighbors: (val: boolean) => void;
+  onColorVibrancyChange: (val: number) => void;
   onHighlightColor: (colorId: string | null) => void;
   onSwapColorGlobally: (fromColorId: string, toColorId: string) => void;
 }
@@ -39,6 +41,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
   activePresetId,
   activeBrushColorId,
   separateNeighbors,
+  colorVibrancy,
   analysis,
   highlightedColorId,
   onSelectPreset,
@@ -50,6 +53,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
   onExtractPhotoPalette,
   onAutoColorAll,
   onToggleSeparateNeighbors,
+  onColorVibrancyChange,
   onHighlightColor,
   onSwapColorGlobally,
 }) => {
@@ -82,6 +86,20 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
 
         <div className="assistant-box">
           <div className="control-label">
+            <label htmlFor="slider-color-vibrancy">Stained-Glass Vibrancy</label>
+            <span className="mono-val">{Math.round(colorVibrancy * 100)}%</span>
+          </div>
+          <input
+            id="slider-color-vibrancy"
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            value={colorVibrancy}
+            onChange={(e) => onColorVibrancyChange(Number(e.target.value))}
+          />
+
+          <div className="control-label" style={{ marginTop: 4 }}>
             <label htmlFor="slider-suggest-count">Target Resin Cups</label>
             <span className="mono-val">{suggestCount} colours</span>
           </div>

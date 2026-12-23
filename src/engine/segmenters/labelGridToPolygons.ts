@@ -343,8 +343,8 @@ export function labelGridToPolygons(
 
   // Cache smoothed canonical boundary chains between (labelA, labelB) so both sides get identical vertices!
   const smoothedChainCache = new Map<string, Point2D[]>();
-  const dpTolerance = 0.45 + smoothness * 1.35; // in grid pixels
-  const chaikinIters = smoothness > 0.65 ? 2 : smoothness > 0.2 ? 1 : 0;
+  const dpTolerance = 0.75 + smoothness * 2.35; // long graceful Tiffany arcs instead of bumpy pixel wiggles
+  const chaikinIters = smoothness >= 0.35 ? 2 : smoothness > 0.12 ? 1 : 0;
 
   const toNormPoint = (vk: number): Point2D => {
     const vx = vk % vw;

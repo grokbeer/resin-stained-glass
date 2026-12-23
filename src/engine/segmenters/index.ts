@@ -244,7 +244,8 @@ export function generateSegments(
     segments,
     palette,
     separateNeighbors,
-    config.style === 'hybrid' ? config.backgroundColorMode : 'photo'
+    config.style === 'hybrid' ? config.backgroundColorMode : 'photo',
+    config.colorVibrancy ?? 0.55
   );
   return segments;
 }
@@ -550,6 +551,7 @@ export function renderStyleThumbnail(
     edgeInfluence: 0.72,
     smoothness: 0.55,
     subjectBias: 0.5,
+    colorVibrancy: 0.55,
     minCellAreaPct: 0.004,
     seed,
   };
