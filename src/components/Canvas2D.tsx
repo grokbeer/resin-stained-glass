@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Check,
   Combine,
   Maximize2,
   MousePointer2,
@@ -12,6 +13,7 @@ import {
 import type {
   AnalyzedPhoto,
   FrameShape,
+  MaskStroke,
   Point2D,
   PrintAnalysis,
   ResinColor,
@@ -45,6 +47,7 @@ interface Canvas2DProps {
   onPickColorFromSegment: (colorId: string) => void;
   onMergeSegments: (idA: number, idB: number) => void;
   onSplitWithLine: (p1: Point2D, p2: Point2D) => void;
+  onAddMaskStroke: (stroke: MaskStroke) => void;
 }
 
 export const Canvas2D: React.FC<Canvas2DProps> = ({
@@ -66,6 +69,7 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
   onPickColorFromSegment,
   onMergeSegments,
   onSplitWithLine,
+  onAddMaskStroke,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -74,6 +78,7 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
   const [hoveredSegId, setHoveredSegId] = useState<number | null>(null);
   const [mergeSourceId, setMergeSourceId] = useState<number | null>(null);
   const [splitDrag, setSplitDrag] = useState<{ start: Point2D; end: Point2D } | null>(null);
+  const [activeMaskStroke, setActiveMaskStroke] = useState<MaskStroke | null>(null);
 
   const isPaintingDrag = useRef(false);
   const isPanningDrag = useRef(false);
@@ -84,13 +89,14 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
     oy: 0,
   });
 
-  // Reset merge source when switching tool
+  const isMaskingTool = toolMode === 'mask-fg' || toolMode === 'mask-bg';
+
   useEffect(() => {
     setMergeSourceId(null);
     setSplitDrag(null);
+    setActiveMaskStroke(null);
   }, [toolMode]);
 
-  // Compute transform between normalized photo space [0..1, 0..aspect] and canvas CSS pixels
   const getTransform = useCallback(() => {
     const container = containerRef.current;
     const cw = container?.clientWidth ?? 800;
@@ -100,7 +106,6 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
     const nw = nb.maxX - nb.minX;
     const nh = nb.maxY - nb.minY;
 
-    // Extra headroom for top hanging loops and bottom inspector bar
     const padX = 56;
     const padTop = 78;
     const padBottom = 104;
@@ -145,14 +150,13 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
     [segments]
   );
 
-  // Render high-DPI canvas whenever state changes
   useEffect(() => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
     if (!canvas || !container) return;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const { cw, ch, scale, ox, oy, normBounds } = getTransform();
+    const { cw, ch, scale, ox, oy } = getTransform();
 
     canvas.width = Math.round(cw * dpr);
     canvas.height = Math.round(ch * dpr);
@@ -165,7 +169,7 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
     ctx.save();
     ctx.scale(dpr, dpr);
 
-    // Subtle studio light-table backdrop
+    // Studio light-table backdrop
     if (viewMode === 'guide') {
       ctx.fillStyle = '#F7F5F0';
       ctx.fillRect(0, 0, cw, ch);
@@ -190,29 +194,8 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
       colorNumMap.set(entry.colorId, idx + 1);
     });
 
-    // Mapping between mm coords (used by PrintAnalysis) and canvas px
-    const mmWidth = analysis
-      ? ringBounds(createOuterFrameRing(frameShape, photo.aspect))
-      : null;
-    const normW = Math.max(1e-4, normBounds.maxX - normBounds.minX);
-    const mmPerNorm = analysis
-      ? analysis.widthMm /
-        Math.max(
-          1e-4,
-          (ringBounds(analysis.outerOutlineMm).maxX -
-            ringBounds(analysis.outerOutlineMm).minX) /
-            (analysis.widthMm / normW)
-        )
-      : 1;
-    void mmWidth;
-    void mmPerNorm;
-
-    // Exact linear map from PrintAnalysis mm coordinates to screen px:
-    // In buildPrintAnalysis: mm = (norm - normBounds.min) * (print.widthMm / normW)
-    // So norm = normBounds.min + mm / mmScale, screen = ox + norm * scale
     const outerNormRing = createOuterFrameRing(frameShape, photo.aspect);
     const baseOuterBounds = ringBounds(outerNormRing);
-    // Recover exact mmPerNorm from outer frame width (excluding hanging loops, width is always unchanged!)
     const pxPerMm = analysis
       ? ((baseOuterBounds.maxX - baseOuterBounds.minX) * scale) /
         Math.max(1, analysis.widthMm)
@@ -244,7 +227,7 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
       }
     };
 
-    // Soft drop shadow beneath the entire piece for physical presence on light table
+    // Soft drop shadow beneath the entire piece
     if (analysis && viewMode === 'glass') {
       ctx.save();
       ctx.shadowColor = 'rgba(28, 25, 20, 0.22)';
@@ -256,12 +239,12 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
       ctx.restore();
     }
 
-    // 1. Render segments (coloured resin glass or soft pour-guide tint)
+    // 1. Render segments
     for (const seg of segments) {
       const clr = paletteMap.get(seg.colorId);
       const hex = clr?.hex ?? '#999999';
       const isSelected = seg.id === selectedSegmentId;
-      const isHovered = seg.id === hoveredSegId;
+      const isHovered = seg.id === hoveredSegId && !isMaskingTool;
       const isMergeSrc = seg.id === mergeSourceId;
       const isDimmed =
         highlightedColorId !== null && seg.colorId !== highlightedColorId;
@@ -272,7 +255,6 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
         ctx.fillStyle = isDimmed ? '#F2EFE9' : `${hex}38`;
         ctx.fill('evenodd');
       } else {
-        // Luminous backlit stained glass fill with subtle directional sheen
         const b = ringBounds(seg.rings[0]);
         const gx0 = ox + b.minX * scale;
         const gy0 = oy + b.minY * scale;
@@ -292,8 +274,7 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
         ctx.fillStyle = hex;
         ctx.fill('evenodd');
 
-        // Backlit glow highlight inside pane
-        grad.addColorStop(0, 'rgba(255, 255, 255, 0.26)');
+        grad.addColorStop(0, 'rgba(255, 255, 255, 0.24)');
         grad.addColorStop(0.45, 'rgba(255, 255, 255, 0.04)');
         grad.addColorStop(1, 'rgba(15, 12, 8, 0.16)');
         ctx.globalAlpha = isDimmed ? 0.1 : 1;
@@ -302,7 +283,6 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
         ctx.restore();
       }
 
-      // Interactive hover / selection / merge highlight
       if (isSelected || isMergeSrc || isHovered) {
         ctx.save();
         traceNormRings(seg.rings);
@@ -316,32 +296,49 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
       }
     }
 
-    // 2. Optional source photo overlay blended cleanly inside the outer frame
-    if (photoOverlayOpacity > 0.01) {
+    // 2. Source photo overlay (also auto-shown softly when using Subject Mask Brush!)
+    const effectivePhotoAlpha = isMaskingTool
+      ? Math.max(0.62, photoOverlayOpacity)
+      : photoOverlayOpacity;
+
+    if (effectivePhotoAlpha > 0.01) {
       ctx.save();
       traceNormRings([outerNormRing]);
       ctx.clip();
-      ctx.globalAlpha = photoOverlayOpacity;
-      ctx.drawImage(
-        photo.imageElement,
-        ox,
-        oy,
-        scale,
-        photo.aspect * scale
-      );
+      ctx.globalAlpha = effectivePhotoAlpha;
+      ctx.drawImage(photo.imageElement, ox, oy, scale, photo.aspect * scale);
       ctx.restore();
     }
 
-    // 3. Draw exact 3D-printable lead frame outline from PrintAnalysis (matches STL 1:1!)
+    // When masking subject vs background, tint foreground vs background subtly so silhouette is unmistakable!
+    if (isMaskingTool) {
+      ctx.save();
+      for (const seg of segments) {
+        traceNormRings(seg.rings);
+        if (seg.role === 'foreground') {
+          ctx.fillStyle = 'rgba(28, 150, 96, 0.26)';
+          ctx.fill('evenodd');
+        } else {
+          ctx.fillStyle = 'rgba(28, 30, 34, 0.34)';
+          ctx.fill('evenodd');
+        }
+      }
+      ctx.restore();
+    }
+
+    // 3. Draw exact 3D-printable lead frame outline from PrintAnalysis
     if (analysis && analysis.frameGroups.length > 0) {
       ctx.save();
-      ctx.fillStyle = viewMode === 'guide' ? '#1B1C1E' : '#1E1F22';
+      ctx.fillStyle = isMaskingTool
+        ? 'rgba(24, 25, 28, 0.55)'
+        : viewMode === 'guide'
+        ? '#1B1C1E'
+        : '#1E1F22';
       for (const grp of analysis.frameGroups) {
         traceMmRings([grp.outer, ...grp.holes]);
         ctx.fill('evenodd');
       }
-      // Subtle top bevel sheen on the 3D-printed lead walls in Glass mode
-      if (viewMode === 'glass') {
+      if (viewMode === 'glass' && !isMaskingTool) {
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
         ctx.lineWidth = 0.8;
         for (const grp of analysis.frameGroups) {
@@ -352,8 +349,8 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
       ctx.restore();
     }
 
-    // 4. Selection / merge outline on top of lead lines so it's always crystal clear
-    if (selectedSegmentId !== null) {
+    // 4. Selection / merge outline
+    if (selectedSegmentId !== null && !isMaskingTool) {
       const sel = segments.find((s) => s.id === selectedSegmentId);
       if (sel) {
         ctx.save();
@@ -382,8 +379,8 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
       }
     }
 
-    // 5. Pour Guide colour-by-number labels inside each printable cavity
-    if (viewMode === 'guide' && analysis) {
+    // 5. Pour Guide colour-by-number labels
+    if (viewMode === 'guide' && analysis && !isMaskingTool) {
       ctx.save();
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -426,7 +423,6 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
       ctx.setLineDash([7, 5]);
       ctx.stroke();
 
-      // End handles
       for (const [hx, hy] of [
         [sx1, sy1],
         [sx2, sy2],
@@ -440,6 +436,26 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
         ctx.lineWidth = 1.5;
         ctx.stroke();
       }
+      ctx.restore();
+    }
+
+    // 7. Live Subject Mask Brush stroke preview
+    if (activeMaskStroke && activeMaskStroke.points.length > 0) {
+      ctx.save();
+      ctx.beginPath();
+      const pts = activeMaskStroke.points;
+      ctx.moveTo(ox + pts[0][0] * scale, oy + pts[0][1] * scale);
+      for (let i = 1; i < pts.length; i++) {
+        ctx.lineTo(ox + pts[i][0] * scale, oy + pts[i][1] * scale);
+      }
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = activeMaskStroke.radiusNorm * 2 * scale;
+      ctx.strokeStyle =
+        activeMaskStroke.kind === 'fg'
+          ? 'rgba(30, 175, 105, 0.72)'
+          : 'rgba(218, 68, 52, 0.72)';
+      ctx.stroke();
       ctx.restore();
     }
 
@@ -457,15 +473,15 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
     highlightedColorId,
     photoOverlayOpacity,
     splitDrag,
+    activeMaskStroke,
+    isMaskingTool,
     getTransform,
   ]);
 
-  // Keep canvas crisp on container resize
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const ro = new ResizeObserver(() => {
-      // Trigger harmless pan state touch to repaint
       setPan((p) => [p[0], p[1]]);
     });
     ro.observe(el);
@@ -482,6 +498,17 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
     if (e.button !== 0) return;
 
     const pt = screenToNorm(e.clientX, e.clientY);
+
+    if (toolMode === 'mask-fg' || toolMode === 'mask-bg') {
+      setActiveMaskStroke({
+        kind: toolMode === 'mask-fg' ? 'fg' : 'bg',
+        points: [pt],
+        radiusNorm: 0.032,
+      });
+      e.currentTarget.setPointerCapture(e.pointerId);
+      return;
+    }
+
     const hit = hitTestSegment(pt);
 
     if (toolMode === 'split') {
@@ -520,7 +547,7 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
       return;
     }
 
-    // Paint tool: select and paint with active brush
+    // Paint tool
     if (hit) {
       onSelectSegment(hit.id);
       if (activeBrushColorId && hit.colorId !== activeBrushColorId) {
@@ -543,6 +570,17 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
 
     const pt = screenToNorm(e.clientX, e.clientY);
 
+    if (activeMaskStroke) {
+      const last = activeMaskStroke.points[activeMaskStroke.points.length - 1];
+      if (!last || Math.hypot(pt[0] - last[0], pt[1] - last[1]) > 0.01) {
+        setActiveMaskStroke({
+          ...activeMaskStroke,
+          points: [...activeMaskStroke.points, pt],
+        });
+      }
+      return;
+    }
+
     if (splitDrag) {
       setSplitDrag({ start: splitDrag.start, end: pt });
       return;
@@ -561,6 +599,11 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
   const handlePointerUp = () => {
     if (isPanningDrag.current) {
       isPanningDrag.current = false;
+      return;
+    }
+    if (activeMaskStroke) {
+      onAddMaskStroke(activeMaskStroke);
+      setActiveMaskStroke(null);
       return;
     }
     if (splitDrag) {
@@ -586,7 +629,7 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
   const activeBrush = palette.find((c) => c.id === activeBrushColorId);
 
   const cursorClass =
-    toolMode === 'split'
+    toolMode === 'split' || isMaskingTool
       ? 'cursor-crosshair'
       : toolMode === 'eyedropper'
       ? 'cursor-copy'
@@ -722,7 +765,7 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
         </div>
       </div>
 
-      {/* Contextual guidance whisper for Merge / Split tools */}
+      {/* Contextual guidance whisper */}
       {toolMode === 'merge' && (
         <div className="tool-whisper">
           {mergeSourceId === null
@@ -734,6 +777,23 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
         <div className="tool-whisper">
           Click and drag a straight cut line across any segment to divide it into
           two panes.
+        </div>
+      )}
+      {isMaskingTool && (
+        <div className="tool-whisper interactive">
+          <span>
+            {toolMode === 'mask-fg'
+              ? 'Swipe green over any part of the subject to include it in the curved foreground.'
+              : 'Swipe red over any background clutter to push it into the geometric backdrop.'}
+          </span>
+          <button
+            type="button"
+            className="whisper-done-btn"
+            onClick={() => onToolModeChange('select')}
+          >
+            <Check size={13} />
+            <span>Done</span>
+          </button>
         </div>
       )}
     </div>

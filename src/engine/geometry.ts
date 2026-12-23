@@ -531,7 +531,7 @@ export function splitRingsByLine(
 export function computeAdjacency(segments: Segment[]): Segment[] {
   const n = segments.length;
   const bounds = segments.map((s) => ringBounds(s.rings[0]));
-  const eps = 0.008; // ~0.8% of width tolerance for touching segments
+  const eps = 0.0022; // Tight edge-touching tolerance so polygons separated by slivers stay distinct
   const neighborSets = segments.map(() => new Set<number>());
 
   for (let i = 0; i < n; i++) {

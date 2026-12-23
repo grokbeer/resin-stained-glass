@@ -2,12 +2,25 @@ export type Point2D = [number, number];
 export type Ring2D = Point2D[]; // Closed polygon ring (outer CCW or hole CW in normalized/mm coords)
 
 export type SegmentStyle =
+  | 'hybrid'
   | 'organic'
   | 'voronoi'
   | 'delaunay'
   | 'contour'
   | 'artdeco'
   | 'hex';
+
+export type BackgroundStyle =
+  | 'sunburst'
+  | 'diamond'
+  | 'voronoi'
+  | 'brick'
+  | 'delaunay'
+  | 'hex';
+
+export type BackgroundColorMode = 'photo' | 'contrast' | 'light';
+
+export type SegmentRole = 'foreground' | 'background';
 
 export type FrameShape =
   | 'rect'
@@ -19,7 +32,14 @@ export type FrameShape =
 
 export type HangingLoopMode = 'none' | 'single' | 'dual';
 
-export type ToolMode = 'select' | 'paint' | 'merge' | 'split' | 'eyedropper';
+export type ToolMode =
+  | 'select'
+  | 'paint'
+  | 'merge'
+  | 'split'
+  | 'eyedropper'
+  | 'mask-fg'
+  | 'mask-bg';
 
 export type ViewMode = 'glass' | 'guide' | '3d';
 
@@ -61,9 +81,23 @@ export interface PalettePreset {
   }>;
 }
 
+export interface MaskStroke {
+  kind: 'fg' | 'bg';
+  points: Point2D[]; // normalized photo coordinates [0..1, 0..aspect]
+  radiusNorm: number;
+}
+
+export interface SubjectMaskResult {
+  width: number;
+  height: number;
+  mask: Uint8Array; // 1 = foreground subject, 0 = background
+  fgRatio: number; // fraction of pixels in foreground
+  fgCenter: Point2D; // visual center in normalized [0..1, 0..aspect]
+}
+
 export interface Segment {
   id: number;
-  /** Outer ring followed by any interior hole rings, in normalized photo space [0..widthNorm, 0..heightNorm] where widthNorm = 1 */
+  /** Outer ring followed by any interior hole rings, in normalized photo space [0..1, 0..aspect] */
   rings: Ring2D[];
   /** Neighbor segment IDs sharing an edge */
   neighbors: number[];
@@ -79,14 +113,21 @@ export interface Segment {
   centroid: Point2D;
   /** Visual label point guaranteed inside the polygon (for pour-guide numbering) */
   labelPoint: Point2D;
+  /** Whether this pane belongs to the foreground subject or geometric background */
+  role?: SegmentRole;
+  /** Local contrast salience [0..1] (high for focal features like eyes/nose so they resist merging) */
+  salience?: number;
 }
 
 export interface SegmentationConfig {
   style: SegmentStyle;
+  backgroundStyle: BackgroundStyle;
+  backgroundColorMode: BackgroundColorMode;
   frameShape: FrameShape;
-  segmentCount: number; // 18..220
-  edgeInfluence: number; // 0..1 (how tightly shapes follow photo edges)
+  segmentCount: number; // 18..180
+  edgeInfluence: number; // 0..1 (how tightly shapes follow photo edges / detail)
   smoothness: number; // 0..1 (boundary smoothing / relaxation)
+  subjectBias: number; // 0..1 (foreground mask expansion / tightness)
   minCellAreaPct: number; // 0..0.015 (auto-merge tiny slivers below this % of total area)
   seed: number;
 }
@@ -153,6 +194,7 @@ export interface SamplePhoto {
   subtitle: string;
   url: string;
   recommendedStyle: SegmentStyle;
+  recommendedBgStyle: BackgroundStyle;
   recommendedFrame: FrameShape;
 }
 

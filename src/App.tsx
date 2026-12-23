@@ -8,7 +8,9 @@ import {
 import { Palette, Printer, Shapes } from 'lucide-react';
 import type {
   AnalyzedPhoto,
+  BackgroundStyle,
   LeftTab,
+  MaskStroke,
   Point2D,
   PrintConfig,
   ResinColor,
@@ -33,7 +35,9 @@ import {
   loadImageFromUrl,
   SAMPLE_PHOTOS,
 } from './engine/imageAnalysis';
+import { computeSubjectMask } from './engine/subjectMask';
 import {
+  BG_STYLE_LIST,
   generateSegments,
   mergeSegmentsById,
   mergeTinySegments,
@@ -59,14 +63,17 @@ import { Preview3D } from './components/Preview3D';
 import { SegmentInspector } from './components/SegmentInspector';
 import { PhotoModal } from './components/PhotoModal';
 
-const STORAGE_KEY_PALETTE = 'vitrail.palette.v1';
+const STORAGE_KEY_PALETTE = 'vitrail.palette.v2';
 
 const DEFAULT_SEG_CONFIG: SegmentationConfig = {
-  style: 'organic',
+  style: 'hybrid',
+  backgroundStyle: 'sunburst',
+  backgroundColorMode: 'photo',
   frameShape: 'arch',
-  segmentCount: 64,
-  edgeInfluence: 0.7,
+  segmentCount: 68,
+  edgeInfluence: 0.75,
   smoothness: 0.55,
+  subjectBias: 0.5,
   minCellAreaPct: 0.004,
   seed: 1,
 };
@@ -109,6 +116,7 @@ export function App() {
   const [photo, setPhoto] = useState<AnalyzedPhoto | null>(null);
   const [segConfig, setSegConfig] = useState<SegmentationConfig>(DEFAULT_SEG_CONFIG);
   const [printConfig, setPrintConfig] = useState<PrintConfig>(DEFAULT_PRINT_CONFIG);
+  const [maskStrokes, setMaskStrokes] = useState<MaskStroke[]>([]);
   const [activePresetId, setActivePresetId] = useState<string>(initialPal.presetId);
   const [palette, setPalette] = useState<ResinColor[]>(initialPal.palette);
   const [activeBrushColorId, setActiveBrushColorId] = useState<string>(
@@ -130,6 +138,9 @@ export function App() {
   const [styleThumbnails, setStyleThumbnails] = useState<
     Partial<Record<SegmentStyle, string>>
   >({});
+  const [bgThumbnails, setBgThumbnails] = useState<
+    Partial<Record<BackgroundStyle, string>>
+  >({});
   const [isPhotoModalOpen, setIsPhotoModalOpen] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
@@ -142,7 +153,6 @@ export function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
-  // Persist user's resin dye shelf in localStorage
   useEffect(() => {
     try {
       localStorage.setItem(
@@ -154,7 +164,6 @@ export function App() {
     }
   }, [activePresetId, palette]);
 
-  // Push segment snapshot onto undo stack
   const commitSegments = useCallback((next: Segment[]) => {
     setSegments((prev) => {
       if (prev.length > 0) {
@@ -191,7 +200,6 @@ export function App() {
     });
   }, []);
 
-  // Keyboard shortcuts for Undo / Redo / Tool switching
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
@@ -207,6 +215,7 @@ export function App() {
         else handleUndo();
       } else if (e.key === 'Escape') {
         setSelectedSegmentId(null);
+        setToolMode('select');
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -220,8 +229,7 @@ export function App() {
     loadImageFromUrl(sample.url)
       .then((img) => {
         if (cancelled) return;
-        const analyzed = analyzePhoto(img, sample.name);
-        setPhoto(analyzed);
+        setPhoto(analyzePhoto(img, sample.name));
       })
       .catch(() => {
         if (!cancelled) setIsPhotoModalOpen(true);
@@ -231,7 +239,13 @@ export function App() {
     };
   }, []);
 
-  // Regenerate segments whenever photo or segmentation config changes
+  // Compute GrabCut foreground subject mask whenever photo, subjectBias, or user strokes change
+  const subjectMask = useMemo(() => {
+    if (!photo) return null;
+    return computeSubjectMask(photo, segConfig.subjectBias, maskStrokes);
+  }, [photo, segConfig.subjectBias, maskStrokes]);
+
+  // Track palette enabled signature so foreground palette-aware segmentation refreshes if shelf changes significantly
   const paletteRef = useRef(palette);
   paletteRef.current = palette;
   const separateRef = useRef(separateNeighbors);
@@ -243,21 +257,65 @@ export function App() {
       photo,
       segConfig,
       paletteRef.current,
-      separateRef.current
+      separateRef.current,
+      subjectMask
     );
     setSegments(generated);
     setHistoryPast([]);
     setHistoryFuture([]);
     setSelectedSegmentId(null);
-  }, [photo, segConfig]);
+  }, [photo, segConfig, subjectMask]);
 
-  // Incrementally generate the 6 live "Try Styles" thumbnails so UI stays silky smooth
+  // Generate live thumbnails for the 6 Geometric Backgrounds (when in hybrid mode)
   useEffect(() => {
-    if (!photo) return;
+    if (!photo || !subjectMask || segConfig.style !== 'hybrid') return;
+    let cancelled = false;
+    setBgThumbnails({});
+
+    const bgStyles = BG_STYLE_LIST.map((b) => b.id);
+    let idx = 0;
+
+    const runNext = () => {
+      if (cancelled || idx >= bgStyles.length) return;
+      const bgSt = bgStyles[idx++];
+      const dataUrl = renderStyleThumbnail(
+        photo,
+        'hybrid',
+        bgSt,
+        segConfig.backgroundColorMode,
+        segConfig.frameShape,
+        paletteRef.current,
+        segConfig.seed,
+        subjectMask
+      );
+      if (!cancelled) {
+        setBgThumbnails((prev) => ({ ...prev, [bgSt]: dataUrl }));
+        window.setTimeout(runNext, 25);
+      }
+    };
+
+    const startTimer = window.setTimeout(runNext, 60);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(startTimer);
+    };
+  }, [
+    photo,
+    subjectMask,
+    segConfig.style,
+    segConfig.backgroundColorMode,
+    segConfig.frameShape,
+    segConfig.seed,
+    activePresetId,
+  ]);
+
+  // Generate live thumbnails for Whole-Photo styles (when user switches to Whole Photo mode)
+  useEffect(() => {
+    if (!photo || segConfig.style === 'hybrid') return;
     let cancelled = false;
     setStyleThumbnails({});
 
-    const styles = STYLE_LIST.map((s) => s.id);
+    const styles = STYLE_LIST.filter((s) => s.id !== 'hybrid').map((s) => s.id);
     let idx = 0;
 
     const runNext = () => {
@@ -266,9 +324,12 @@ export function App() {
       const dataUrl = renderStyleThumbnail(
         photo,
         st,
+        segConfig.backgroundStyle,
+        'photo',
         segConfig.frameShape,
         paletteRef.current,
-        segConfig.seed
+        segConfig.seed,
+        null
       );
       if (!cancelled) {
         setStyleThumbnails((prev) => ({ ...prev, [st]: dataUrl }));
@@ -281,9 +342,15 @@ export function App() {
       cancelled = true;
       window.clearTimeout(startTimer);
     };
-  }, [photo, segConfig.frameShape, segConfig.seed, activePresetId]);
+  }, [
+    photo,
+    segConfig.style,
+    segConfig.backgroundStyle,
+    segConfig.frameShape,
+    segConfig.seed,
+    activePresetId,
+  ]);
 
-  // Compute physical 3D print analysis (cavities, lead walls, resin mL, filament g)
   const analysis = useMemo(() => {
     if (!photo || segments.length === 0) return null;
     return buildPrintAnalysis(
@@ -294,15 +361,21 @@ export function App() {
     );
   }, [photo, segments, segConfig.frameShape, printConfig]);
 
-  // Handlers
+  const bgColorModeForAuto =
+    segConfig.style === 'hybrid' ? segConfig.backgroundColorMode : 'photo';
+
   const handleSelectSample = async (sample: SamplePhoto) => {
     try {
       const img = await loadImageFromUrl(sample.url);
+      setMaskStrokes([]);
+      setToolMode('select');
       setPhoto(analyzePhoto(img, sample.name));
       setSegConfig((prev) => ({
         ...prev,
         style: sample.recommendedStyle,
+        backgroundStyle: sample.recommendedBgStyle,
         frameShape: sample.recommendedFrame,
+        subjectBias: 0.5,
       }));
       showToast(`Loaded "${sample.name}"`);
     } catch {
@@ -314,8 +387,15 @@ export function App() {
     try {
       const img = await loadImageFromFile(file);
       const cleanName = file.name.replace(/\.[^/.]+$/, '');
+      setMaskStrokes([]);
+      setToolMode('select');
       setPhoto(analyzePhoto(img, cleanName));
-      showToast(`Loaded "${cleanName}"`);
+      setSegConfig((prev) => ({
+        ...prev,
+        style: 'hybrid',
+        subjectBias: 0.5,
+      }));
+      showToast(`Loaded "${cleanName}" — subject detected automatically`);
     } catch {
       showToast('Unsupported image format');
     }
@@ -325,9 +405,23 @@ export function App() {
     setSegConfig((prev) => ({ ...prev, ...patch }));
   };
 
+  const handleAddMaskStroke = (stroke: MaskStroke) => {
+    setMaskStrokes((prev) => [...prev, stroke]);
+    showToast(
+      stroke.kind === 'fg'
+        ? 'Expanded foreground subject silhouette'
+        : 'Removed area from subject silhouette'
+    );
+  };
+
+  const handleResetMaskStrokes = () => {
+    setMaskStrokes([]);
+    setSegConfig((prev) => ({ ...prev, subjectBias: 0.5 }));
+    showToast('Reset subject cutout to automatic detection');
+  };
+
   const handleCleanupTinyCells = () => {
     if (!photo || segments.length <= 4) return;
-    // Merge cells below 1.2% of total area (or smallest 15% of cavities)
     const totalArea = segments.reduce((s, seg) => s + seg.areaNorm, 0);
     const minArea = Math.max(totalArea * 0.0085, 0.004);
     const cleaned = mergeTinySegments(segments, minArea, photo, palette);
@@ -335,7 +429,9 @@ export function App() {
     if (removed > 0) {
       commitSegments(cleaned);
       setSelectedSegmentId(null);
-      showToast(`Merged ${removed} tiny ${removed === 1 ? 'sliver' : 'slivers'} into neighbouring panes`);
+      showToast(
+        `Merged ${removed} tiny ${removed === 1 ? 'sliver' : 'slivers'} into neighbouring panes`
+      );
     } else {
       showToast('All segments are already cleanly sized for pouring');
     }
@@ -374,7 +470,9 @@ export function App() {
     setPalette(nextPal);
     setActiveBrushColorId(nextPal[0]?.id ?? '');
     if (segments.length > 0) {
-      commitSegments(autoColorSegments(segments, nextPal, separateNeighbors));
+      commitSegments(
+        autoColorSegments(segments, nextPal, separateNeighbors, bgColorModeForAuto)
+      );
     }
     showToast('Switched resin colour kit and re-matched segments');
   };
@@ -390,9 +488,10 @@ export function App() {
       c.id === colorId ? { ...c, enabled: !c.enabled } : c
     );
     setPalette(nextPal);
-    // Re-color segments that used the newly disabled color
     if (target?.enabled && segments.length > 0) {
-      commitSegments(autoColorSegments(segments, nextPal, separateNeighbors));
+      commitSegments(
+        autoColorSegments(segments, nextPal, separateNeighbors, bgColorModeForAuto)
+      );
     }
   };
 
@@ -416,7 +515,9 @@ export function App() {
       setActiveBrushColorId(nextPal[0].id);
     }
     if (segments.some((s) => s.colorId === colorId)) {
-      commitSegments(autoColorSegments(segments, nextPal, separateNeighbors));
+      commitSegments(
+        autoColorSegments(segments, nextPal, separateNeighbors, bgColorModeForAuto)
+      );
     }
   };
 
@@ -432,7 +533,9 @@ export function App() {
     setPalette(nextPal);
     const firstEnabled = nextPal.find((c) => c.enabled);
     if (firstEnabled) setActiveBrushColorId(firstEnabled.id);
-    commitSegments(autoColorSegments(segments, nextPal, separateNeighbors));
+    commitSegments(
+      autoColorSegments(segments, nextPal, separateNeighbors, bgColorModeForAuto)
+    );
     showToast(`Selected best ${bestIds.size} resin colours from your shelf`);
   };
 
@@ -443,20 +546,26 @@ export function App() {
     setActivePresetId('custom-extracted');
     setPalette(extracted);
     setActiveBrushColorId(extracted[0].id);
-    commitSegments(autoColorSegments(segments, extracted, separateNeighbors));
+    commitSegments(
+      autoColorSegments(segments, extracted, separateNeighbors, bgColorModeForAuto)
+    );
     showToast(`Extracted ${extracted.length} custom resin mixes from photo`);
   };
 
   const handleAutoColorAll = () => {
     if (segments.length === 0) return;
-    commitSegments(autoColorSegments(segments, palette, separateNeighbors));
+    commitSegments(
+      autoColorSegments(segments, palette, separateNeighbors, bgColorModeForAuto)
+    );
     showToast('Re-matched all panes to your available resin colours');
   };
 
   const handleToggleSeparateNeighbors = (val: boolean) => {
     setSeparateNeighbors(val);
     if (segments.length > 0) {
-      commitSegments(autoColorSegments(segments, palette, val));
+      commitSegments(
+        autoColorSegments(segments, palette, val, bgColorModeForAuto)
+      );
     }
   };
 
@@ -469,7 +578,6 @@ export function App() {
     showToast(`Swapped all matching panes to ${toName}`);
   };
 
-  // Exports
   const safeBaseFilename = (photo?.name ?? 'stained-glass')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
@@ -518,6 +626,12 @@ export function App() {
     [segments, selectedSegmentId]
   );
 
+  const fgCountActual = useMemo(
+    () => segments.filter((s) => s.role === 'foreground').length,
+    [segments]
+  );
+  const bgCountActual = segments.length - fgCountActual;
+
   return (
     <div
       className="studio-root"
@@ -555,7 +669,6 @@ export function App() {
       />
 
       <main className="studio-workspace">
-        {/* Left Craft Control Panel */}
         <aside className="studio-sidebar" aria-label="Stained glass controls">
           <div className="sidebar-tabs" role="tablist">
             <button
@@ -598,8 +711,15 @@ export function App() {
               <StylePanel
                 config={segConfig}
                 segmentCountActual={segments.length}
-                thumbnails={styleThumbnails}
+                fgCountActual={fgCountActual}
+                bgCountActual={bgCountActual}
+                toolMode={toolMode}
+                hasMaskStrokes={maskStrokes.length > 0}
+                styleThumbnails={styleThumbnails}
+                bgThumbnails={bgThumbnails}
                 onUpdateConfig={handleUpdateSegConfig}
+                onToolModeChange={setToolMode}
+                onResetMaskStrokes={handleResetMaskStrokes}
                 onCleanupTinyCells={handleCleanupTinyCells}
               />
             )}
@@ -640,7 +760,6 @@ export function App() {
           </div>
         </aside>
 
-        {/* Center Light-Table / 3D Viewport */}
         <section className="studio-stage" aria-label="Interactive stained glass preview">
           {!photo ? (
             <div className="stage-loading">Preparing studio light table...</div>
@@ -677,22 +796,25 @@ export function App() {
                 }}
                 onMergeSegments={handleMergeSegments}
                 onSplitWithLine={handleSplitWithLine}
+                onAddMaskStroke={handleAddMaskStroke}
               />
 
-              {selectedSegment && (
-                <SegmentInspector
-                  segment={selectedSegment}
-                  allSegments={segments}
-                  palette={palette}
-                  analysis={analysis}
-                  onAssignColor={(segId, colorId) => {
-                    handlePaintSegment(segId, colorId);
-                    setActiveBrushColorId(colorId);
-                  }}
-                  onMergeWithClosestNeighbor={handleMergeSegments}
-                  onClose={() => setSelectedSegmentId(null)}
-                />
-              )}
+              {selectedSegment &&
+                toolMode !== 'mask-fg' &&
+                toolMode !== 'mask-bg' && (
+                  <SegmentInspector
+                    segment={selectedSegment}
+                    allSegments={segments}
+                    palette={palette}
+                    analysis={analysis}
+                    onAssignColor={(segId, colorId) => {
+                      handlePaintSegment(segId, colorId);
+                      setActiveBrushColorId(colorId);
+                    }}
+                    onMergeWithClosestNeighbor={handleMergeSegments}
+                    onClose={() => setSelectedSegmentId(null)}
+                  />
+                )}
             </>
           )}
         </section>

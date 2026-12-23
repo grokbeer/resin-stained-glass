@@ -254,7 +254,8 @@ export function labelGridToPolygons(
   w: number,
   h: number,
   aspect: number,
-  smoothness: number
+  smoothness: number,
+  excludeLabel = -999
 ): Ring2D[][] {
   const vw = w + 1;
   const vKey = (vx: number, vy: number) => vy * vw + vx;
@@ -305,7 +306,7 @@ export function labelGridToPolygons(
     leftLabel: number,
     rightLabel: number
   ) => {
-    if (leftLabel < 0) return;
+    if (leftLabel < 0 || leftLabel === excludeLabel) return;
     let list = edgesByLabel.get(leftLabel);
     if (!list) {
       list = [];

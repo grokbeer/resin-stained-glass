@@ -1,12 +1,15 @@
 import type {
   AnalyzedPhoto,
+  BackgroundStyle,
   FrameShape,
   Point2D,
   ResinColor,
   Ring2D,
   Segment,
   SegmentationConfig,
+  SegmentRole,
   SegmentStyle,
+  SubjectMaskResult,
 } from '../../types/studio';
 import { autoColorSegments, deltaE, findClosestColor, rgbToLab } from '../color';
 import {
@@ -20,6 +23,7 @@ import {
   unionSegmentRings,
 } from '../geometry';
 import { samplePolygonRgb } from '../imageAnalysis';
+import { generateHybridPolygons, type RolePolygon } from './hybrid';
 import {
   generateArtDecoPolygons,
   generateContourPolygons,
@@ -37,34 +41,78 @@ export interface StyleMeta {
 
 export const STYLE_LIST: StyleMeta[] = [
   {
+    id: 'hybrid',
+    name: 'Classic Subject',
+    tagline: 'Curved subject + geometric backdrop',
+  },
+  {
     id: 'organic',
     name: 'Organic Glass',
-    tagline: 'Curved panes hugging photo contours',
-  },
-  {
-    id: 'voronoi',
-    name: 'Voronoi Mosaic',
-    tagline: 'Classic angular stained-glass shards',
-  },
-  {
-    id: 'delaunay',
-    name: 'Low-Poly Facets',
-    tagline: 'Crisp geometric triangular panes',
+    tagline: 'Curved panes across whole photo',
   },
   {
     id: 'contour',
     name: 'Tiffany Contours',
-    tagline: 'Bold colour-zoned glass silhouettes',
+    tagline: 'Bold colour-zoned silhouettes',
+  },
+  {
+    id: 'voronoi',
+    name: 'Voronoi Mosaic',
+    tagline: 'Angular edge-guided glass shards',
+  },
+  {
+    id: 'delaunay',
+    name: 'Low-Poly Facets',
+    tagline: 'Geometric triangular facets',
   },
   {
     id: 'artdeco',
     name: 'Art Deco Grid',
-    tagline: 'Architectural Prairie-style rectangles',
+    tagline: 'Architectural Prairie rectangles',
   },
   {
     id: 'hex',
     name: 'Honeycomb Hex',
-    tagline: 'Structured hexagonal suncatcher cells',
+    tagline: 'Hexagonal suncatcher lattice',
+  },
+];
+
+export interface BackgroundStyleMeta {
+  id: BackgroundStyle;
+  name: string;
+  tagline: string;
+}
+
+export const BG_STYLE_LIST: BackgroundStyleMeta[] = [
+  {
+    id: 'sunburst',
+    name: 'Sunburst Rays',
+    tagline: 'Radial halo rays behind subject',
+  },
+  {
+    id: 'diamond',
+    name: 'Diamond Lattice',
+    tagline: 'Classic cathedral quarry diamonds',
+  },
+  {
+    id: 'voronoi',
+    name: 'Geometric Shards',
+    tagline: 'Relaxed angular leaded panes',
+  },
+  {
+    id: 'brick',
+    name: 'Cathedral Brick',
+    tagline: 'Staggered Victorian rectangles',
+  },
+  {
+    id: 'delaunay',
+    name: 'Faceted Triangles',
+    tagline: 'Crisp triangular glass mosaic',
+  },
+  {
+    id: 'hex',
+    name: 'Honeycomb Hex',
+    tagline: 'Structured hexagonal glass tiles',
   },
 ];
 
@@ -82,7 +130,7 @@ export const FRAME_LIST: FrameMeta[] = [
   { id: 'square', name: 'Square' },
 ];
 
-function buildRawPolygons(
+function buildRawWholePolygons(
   photo: AnalyzedPhoto,
   config: SegmentationConfig
 ): Ring2D[][] {
@@ -99,6 +147,8 @@ function buildRawPolygons(
       return generateArtDecoPolygons(photo, config);
     case 'hex':
       return generateHexPolygons(photo, config);
+    case 'hybrid':
+      return generateOrganicPolygons(photo, config);
   }
 }
 
@@ -107,7 +157,9 @@ function hydrateSegment(
   rings: Ring2D[],
   photo: AnalyzedPhoto,
   palette: ResinColor[],
-  overrideColorId?: string
+  overrideColorId?: string,
+  role?: SegmentRole,
+  salience?: number
 ): Segment {
   const photoRgb = samplePolygonRgb(rings, photo);
   const photoLab = rgbToLab(photoRgb);
@@ -122,44 +174,63 @@ function hydrateSegment(
     areaNorm: polygonArea(rings),
     centroid: ringCentroid(rings[0]),
     labelPoint: computeLabelPoint(rings),
+    role,
+    salience,
   };
 }
 
 /**
- * Full segmentation pipeline:
- * 1. Generate raw polygons for the chosen style
- * 2. Clip to the selected outer frame shape
- * 3. Sample photo colors & compute adjacency
- * 4. Merge unpourably tiny slivers into their best adjacent neighbor
- * 5. Assign resin colors (with optional neighbor contrast)
+ * Full segmentation pipeline supporting both Classic Hybrid (Curved Subject + Geometric BG)
+ * and whole-photo styles.
  */
 export function generateSegments(
   photo: AnalyzedPhoto,
   config: SegmentationConfig,
   palette: ResinColor[],
-  separateNeighbors: boolean
+  separateNeighbors: boolean,
+  subjectMask?: SubjectMaskResult | null
 ): Segment[] {
   const frameRing = createOuterFrameRing(config.frameShape, photo.aspect);
   const frameArea = polygonArea([frameRing]);
-  const rawPolys = buildRawPolygons(photo, config);
 
-  const clippedPolys: Ring2D[][] = [];
-  for (const rings of rawPolys) {
-    const clipped = clipRingsToFrame(rings, frameRing);
-    for (const piece of clipped) {
-      if (polygonArea(piece) > frameArea * 0.00025) {
-        clippedPolys.push(piece);
+  let rolePolys: RolePolygon[];
+
+  if (config.style === 'hybrid' && subjectMask) {
+    rolePolys = generateHybridPolygons(
+      photo,
+      subjectMask,
+      frameRing,
+      config,
+      palette
+    );
+  } else {
+    const rawPolys = buildRawWholePolygons(photo, config);
+    rolePolys = [];
+    for (const rings of rawPolys) {
+      const clipped = clipRingsToFrame(rings, frameRing);
+      for (const piece of clipped) {
+        if (polygonArea(piece) > frameArea * 0.00025) {
+          rolePolys.push({ rings: piece, role: 'foreground', salience: 0.4 });
+        }
       }
     }
   }
 
-  let segments: Segment[] = clippedPolys.map((rings, idx) =>
-    hydrateSegment(idx + 1, rings, photo, palette)
+  let segments: Segment[] = rolePolys.map((rp, idx) =>
+    hydrateSegment(
+      idx + 1,
+      rp.rings,
+      photo,
+      palette,
+      undefined,
+      rp.role,
+      rp.salience
+    )
   );
 
   segments = computeAdjacency(segments);
 
-  // Merge tiny slivers below minCellAreaPct into their closest-color neighbor
+  // Merge tiny slivers strictly within the same role (NEVER blur the subject silhouette!)
   if (config.minCellAreaPct > 0) {
     segments = mergeTinySegments(
       segments,
@@ -169,12 +240,18 @@ export function generateSegments(
     );
   }
 
-  segments = autoColorSegments(segments, palette, separateNeighbors);
+  segments = autoColorSegments(
+    segments,
+    palette,
+    separateNeighbors,
+    config.style === 'hybrid' ? config.backgroundColorMode : 'photo'
+  );
   return segments;
 }
 
 /**
- * Merge segments smaller than `minAreaNorm` into their perceptually closest adjacent neighbor.
+ * Merge segments smaller than `minAreaNorm` into their perceptually closest adjacent
+ * SAME-ROLE neighbor, while protecting small high-contrast focal features (like eyes/noses).
  */
 export function mergeTinySegments(
   segments: Segment[],
@@ -183,55 +260,91 @@ export function mergeTinySegments(
   palette: ResinColor[]
 ): Segment[] {
   let current = [...segments];
+  const unmergeable = new Set<number>();
   let safety = 0;
 
-  while (safety < 120) {
+  while (safety < 160) {
     safety++;
-    // Find smallest segment below threshold that has at least one neighbor
-    let smallestIdx = -1;
-    let smallestArea = minAreaNorm;
-    for (let i = 0; i < current.length; i++) {
-      if (
-        current[i].areaNorm < smallestArea &&
-        current[i].neighbors.length > 0
-      ) {
-        smallestArea = current[i].areaNorm;
-        smallestIdx = i;
-      }
-    }
-    if (smallestIdx === -1 || current.length <= 2) break;
-
-    const target = current[smallestIdx];
     const segById = new Map<number, Segment>();
     for (const s of current) segById.set(s.id, s);
 
-    // Choose neighbor with closest photo color
-    let bestNeighbor: Segment | null = null;
-    let bestDist = Infinity;
-    for (const nid of target.neighbors) {
-      const n = segById.get(nid);
-      if (!n) continue;
-      const d = deltaE(target.photoLab, n.photoLab);
-      if (d < bestDist) {
-        bestDist = d;
-        bestNeighbor = n;
+    // Find smallest mergeable segment
+    let smallestIdx = -1;
+    let smallestArea = Infinity;
+
+    for (let i = 0; i < current.length; i++) {
+      const s = current[i];
+      if (unmergeable.has(s.id) || s.neighbors.length === 0) continue;
+
+      // Require at least one neighbor with the same role (if roles are used)
+      const sameRoleNeighbors = s.neighbors
+        .map((id) => segById.get(id))
+        .filter((n): n is Segment => Boolean(n && n.role === s.role));
+
+      if (sameRoleNeighbors.length === 0) continue;
+
+      // Protect high-contrast foreground features (e.g. eye or dark nose) down to 25% of threshold
+      let effectiveThresh = minAreaNorm;
+      if (s.role === 'foreground') {
+        let minDe = Infinity;
+        for (const n of sameRoleNeighbors) {
+          const d = deltaE(s.photoLab, n.photoLab);
+          if (d < minDe) minDe = d;
+        }
+        if (minDe > 16) {
+          effectiveThresh = minAreaNorm * 0.25;
+        }
+      } else if (s.role === 'background') {
+        effectiveThresh = minAreaNorm * 1.2;
+      }
+
+      if (s.areaNorm < effectiveThresh && s.areaNorm < smallestArea) {
+        smallestArea = s.areaNorm;
+        smallestIdx = i;
       }
     }
 
-    if (!bestNeighbor) break;
+    if (smallestIdx === -1 || current.length <= 2) break;
 
-    const mergedRingsList = unionSegmentRings([target.rings, bestNeighbor.rings]);
-    if (mergedRingsList.length === 0) break;
+    const target = current[smallestIdx];
+    const candidateNeighbors = target.neighbors
+      .map((nid) => segById.get(nid))
+      .filter((n): n is Segment => Boolean(n && n.role === target.role))
+      .sort(
+        (a, b) =>
+          deltaE(target.photoLab, a.photoLab) -
+          deltaE(target.photoLab, b.photoLab)
+      );
 
+    let mergedInto: Segment | null = null;
+    let mergedRings: Ring2D[] | null = null;
+
+    for (const cand of candidateNeighbors) {
+      const unioned = unionSegmentRings([target.rings, cand.rings]);
+      // Only accept if Clipper truly fused them into ONE contiguous polygon!
+      if (unioned.length === 1) {
+        mergedInto = cand;
+        mergedRings = unioned[0];
+        break;
+      }
+    }
+
+    if (!mergedInto || !mergedRings) {
+      unmergeable.add(target.id);
+      continue;
+    }
+
+    const bestNeighbor = mergedInto;
     const mergedSeg = hydrateSegment(
       bestNeighbor.id,
-      mergedRingsList[0],
+      mergedRings,
       photo,
       palette,
-      bestNeighbor.colorId
+      bestNeighbor.colorId,
+      bestNeighbor.role,
+      bestNeighbor.salience
     );
 
-    // Replace neighbor with mergedSeg, remove target, and update neighbor references fast
     const updatedNeighbors = new Set<number>([
       ...bestNeighbor.neighbors,
       ...target.neighbors,
@@ -253,7 +366,6 @@ export function mergeTinySegments(
       });
   }
 
-  // Re-index cleanly 1..N and ensure exact adjacency
   const reindexed = current.map((s, i) => ({ ...s, id: i + 1 }));
   return computeAdjacency(reindexed);
 }
@@ -274,9 +386,7 @@ export function mergeSegmentsById(
   const unioned = unionSegmentRings([segA.rings, segB.rings]);
   if (unioned.length === 0) return segments;
 
-  // Keep the larger segment's assigned colour so painting feels intuitive
-  const keepColorId =
-    segA.areaNorm >= segB.areaNorm ? segA.colorId : segB.colorId;
+  const dominant = segA.areaNorm >= segB.areaNorm ? segA : segB;
   const maxId = segments.reduce((m, s) => Math.max(m, s.id), 0);
 
   const newSegs = unioned.map((rings, idx) =>
@@ -285,7 +395,9 @@ export function mergeSegmentsById(
       rings,
       photo,
       palette,
-      keepColorId
+      dominant.colorId,
+      dominant.role,
+      dominant.salience
     )
   );
 
@@ -312,7 +424,6 @@ export function splitSegmentsWithLine(
       continue;
     }
 
-    // Quick line-segment vs bbox check so we only slice segments the user actually dragged across
     const segMinX = Math.min(p1[0], p2[0]);
     const segMaxX = Math.max(p1[0], p2[0]);
     const segMinY = Math.min(p1[1], p2[1]);
@@ -341,7 +452,17 @@ export function splitSegmentsWithLine(
       didSplit = true;
       pieces.forEach((pieceRings, idx) => {
         const newId = idx === 0 ? seg.id : ++maxId;
-        result.push(hydrateSegment(newId, pieceRings, photo, palette));
+        result.push(
+          hydrateSegment(
+            newId,
+            pieceRings,
+            photo,
+            palette,
+            undefined,
+            seg.role,
+            seg.salience
+          )
+        );
       });
     } else {
       result.push(seg);
@@ -352,30 +473,14 @@ export function splitSegmentsWithLine(
   return { segments: computeAdjacency(result), didSplit: true };
 }
 
-/**
- * Render a fast miniature preview dataURL of a given SegmentStyle on the user's photo
- * for the interactive "Try Styles" visual picker!
- */
-export function renderStyleThumbnail(
-  photo: AnalyzedPhoto,
-  style: SegmentStyle,
+/** Draw segments into a crisp square miniature thumbnail dataURL */
+function drawSegmentsThumbnail(
+  segs: Segment[],
+  aspect: number,
   frameShape: FrameShape,
-  palette: ResinColor[],
-  seed: number
+  palette: ResinColor[]
 ): string {
-  const thumbConfig: SegmentationConfig = {
-    style,
-    frameShape,
-    segmentCount: 38,
-    edgeInfluence: 0.65,
-    smoothness: 0.55,
-    minCellAreaPct: 0.004,
-    seed,
-  };
-
-  const segs = generateSegments(photo, thumbConfig, palette, false);
   const colorMap = new Map(palette.map((c) => [c.id, c.hex]));
-
   const size = 148;
   const pad = 8;
   const canvas = document.createElement('canvas');
@@ -384,12 +489,9 @@ export function renderStyleThumbnail(
   const ctx = canvas.getContext('2d')!;
   ctx.clearRect(0, 0, size, size);
 
-  const scale = Math.min(
-    (size - pad * 2) / 1,
-    (size - pad * 2) / photo.aspect
-  );
+  const scale = Math.min((size - pad * 2) / 1, (size - pad * 2) / aspect);
   const ox = (size - 1 * scale) * 0.5;
-  const oy = (size - photo.aspect * scale) * 0.5;
+  const oy = (size - aspect * scale) * 0.5;
 
   ctx.save();
   ctx.translate(ox, oy);
@@ -407,14 +509,13 @@ export function renderStyleThumbnail(
     }
     ctx.fillStyle = colorMap.get(seg.colorId) ?? '#888';
     ctx.fill('evenodd');
-    ctx.lineWidth = 2.0 / scale;
+    ctx.lineWidth = 1.9 / scale;
     ctx.lineJoin = 'round';
     ctx.strokeStyle = '#1E1F22';
     ctx.stroke();
   }
 
-  // Crisp outer frame stroke
-  const outer = createOuterFrameRing(frameShape, photo.aspect);
+  const outer = createOuterFrameRing(frameShape, aspect);
   ctx.beginPath();
   ctx.moveTo(outer[0][0], outer[0][1]);
   for (let i = 1; i < outer.length; i++) {
@@ -427,4 +528,32 @@ export function renderStyleThumbnail(
   ctx.restore();
 
   return canvas.toDataURL('image/png');
+}
+
+/** Render miniature preview for a whole-photo or hybrid style */
+export function renderStyleThumbnail(
+  photo: AnalyzedPhoto,
+  style: SegmentStyle,
+  backgroundStyle: BackgroundStyle,
+  backgroundColorMode: SegmentationConfig['backgroundColorMode'],
+  frameShape: FrameShape,
+  palette: ResinColor[],
+  seed: number,
+  subjectMask?: SubjectMaskResult | null
+): string {
+  const thumbConfig: SegmentationConfig = {
+    style,
+    backgroundStyle,
+    backgroundColorMode,
+    frameShape,
+    segmentCount: 40,
+    edgeInfluence: 0.72,
+    smoothness: 0.55,
+    subjectBias: 0.5,
+    minCellAreaPct: 0.004,
+    seed,
+  };
+
+  const segs = generateSegments(photo, thumbConfig, palette, false, subjectMask);
+  return drawSegmentsThumbnail(segs, photo.aspect, frameShape, palette);
 }

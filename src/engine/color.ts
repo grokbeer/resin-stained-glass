@@ -1,4 +1,5 @@
 import type {
+  BackgroundColorMode,
   ColorSuggestion,
   Lab,
   PalettePreset,
@@ -102,25 +103,50 @@ export function createResinColor(
 export const PALETTE_PRESETS: PalettePreset[] = [
   {
     id: 'cathedral-16',
-    name: 'Classic Cathedral (16)',
-    description: 'Balanced stained-glass resin dye kit covering rich primaries, earth tones, and clear glass',
+    name: 'Classic Cathedral (18)',
+    description: 'Balanced stained-glass resin dye kit covering rich primaries, pet/earth tones, and clear glass',
     colors: [
       { name: 'Ruby Red', hex: '#C62828', finish: 'transparent' },
       { name: 'Poppy Flame', hex: '#EA5225', finish: 'transparent' },
       { name: 'Amber Honey', hex: '#E09124', finish: 'transparent' },
       { name: 'Sunlit Gold', hex: '#EFC84A', finish: 'transparent' },
-      { name: 'Olive Moss', hex: '#687C36', finish: 'transparent' },
+      { name: 'Sage Eye', hex: '#7A9656', finish: 'transparent' },
       { name: 'Emerald Leaf', hex: '#227D49', finish: 'transparent' },
       { name: 'Peacock Teal', hex: '#147F8A', finish: 'transparent' },
       { name: 'Kingfisher Cyan', hex: '#25A0C4', finish: 'transparent' },
       { name: 'Cobalt Sky', hex: '#2660A4', finish: 'transparent' },
       { name: 'Midnight Indigo', hex: '#1E315C', finish: 'transparent' },
       { name: 'Amethyst Plum', hex: '#7C418A', finish: 'transparent' },
-      { name: 'Blossom Rose', hex: '#DF95A4', finish: 'translucent' },
-      { name: 'Warm Sienna', hex: '#9A542E', finish: 'transparent' },
-      { name: 'Smoky Bark', hex: '#504238', finish: 'translucent' },
+      { name: 'Blossom Rose', hex: '#DDA2A0', finish: 'translucent' },
+      { name: 'Caramel Tan', hex: '#BC8A5A', finish: 'translucent' },
+      { name: 'Warm Sienna', hex: '#8F5633', finish: 'transparent' },
+      { name: 'Smoky Umber', hex: '#544338', finish: 'translucent' },
+      { name: 'Deep Espresso', hex: '#2B2420', finish: 'opaque' },
       { name: 'Frosted Opal', hex: '#EAE5DA', finish: 'translucent' },
       { name: 'Clear Crystal', hex: '#D8E3E8', finish: 'transparent' },
+    ],
+  },
+  {
+    id: 'pet-portrait-14',
+    name: 'Pet & Wildlife Portraits (16)',
+    description: 'Natural fur/feather earth & grey tones, eye greens/ambers, nose charcoal, and luminous sky glass',
+    colors: [
+      { name: 'Cream Ivory', hex: '#ECE5D8', finish: 'translucent' },
+      { name: 'Silver Pewter', hex: '#A5A096', finish: 'translucent' },
+      { name: 'Soft Taupe', hex: '#8F8274', finish: 'translucent' },
+      { name: 'Warm Sand', hex: '#D4B48C', finish: 'translucent' },
+      { name: 'Caramel Fur', hex: '#B48352', finish: 'translucent' },
+      { name: 'Russet Chestnut', hex: '#8B4D2B', finish: 'transparent' },
+      { name: 'Tabby Umber', hex: '#634E3F', finish: 'translucent' },
+      { name: 'Dark Espresso', hex: '#342A24', finish: 'opaque' },
+      { name: 'Soft Blush', hex: '#D89E96', finish: 'translucent' },
+      { name: 'Cat-Eye Sage', hex: '#7C9B58', finish: 'transparent' },
+      { name: 'Amber Iris', hex: '#DE9B2A', finish: 'transparent' },
+      { name: 'Forest Moss', hex: '#3D6E42', finish: 'transparent' },
+      { name: 'Sky Glass', hex: '#6BA7D6', finish: 'transparent' },
+      { name: 'Cobalt Accent', hex: '#2A5D9E', finish: 'transparent' },
+      { name: 'Seafoam Clear', hex: '#8AC5BE', finish: 'transparent' },
+      { name: 'Clear Crystal', hex: '#DEE7EC', finish: 'transparent' },
     ],
   },
   {
@@ -254,7 +280,6 @@ export function suggestColorsForSegment(
     };
   });
 
-  // Always include the absolute closest photo match first, plus high-contrast neighbor-safe options
   scored.sort((a, b) => a.deltaE - b.deltaE);
   const closest = scored[0];
   const byContrast = [...scored].sort((a, b) => a.rankScore - b.rankScore);
@@ -296,38 +321,134 @@ export function suggestColorsForSegment(
 
 /**
  * Auto-assign available resin colours to all segments.
- * When `separateNeighbors` is true, nudges adjacent segments that would share the
- * same colour to take a close secondary colour if within a sensible perceptual threshold.
+ * Respects `backgroundColorMode` for background panes in Hybrid Subject+Background mode:
+ * - 'photo': faithfully matches photo background colours
+ * - 'contrast': picks 2-3 luminous contrasting colours from the available shelf so the subject pops!
+ * - 'light': picks the 2-3 lightest available colours for a classic bright suncatcher backdrop
  */
 export function autoColorSegments(
   segments: Segment[],
   palette: ResinColor[],
-  separateNeighbors: boolean
+  separateNeighbors: boolean,
+  backgroundColorMode: BackgroundColorMode = 'photo'
 ): Segment[] {
   const enabled = palette.filter((c) => c.enabled);
   const candidates = enabled.length > 0 ? enabled : palette;
   if (candidates.length === 0) return segments;
 
-  // Initial perceptual match
+  // Determine foreground average Lab so 'contrast' backdrop chooses hues that make the subject pop!
+  const fgSegs = segments.filter((s) => s.role === 'foreground');
+  const bgSegs = segments.filter((s) => s.role === 'background');
+
+  let bgPool: ResinColor[] = candidates;
+  if (bgSegs.length > 0 && backgroundColorMode !== 'photo') {
+    if (backgroundColorMode === 'light') {
+      bgPool = [...candidates]
+        .sort((a, b) => b.lab.l - a.lab.l)
+        .slice(0, Math.min(3, candidates.length));
+    } else if (backgroundColorMode === 'contrast') {
+      // Compute area-weighted foreground mean Lab & primary used foreground colors
+      let fgL = 50,
+        fgA = 0,
+        fgB = 0,
+        fgW = 0;
+      const fgPrimaryIds = new Set<string>();
+      for (const fs of fgSegs) {
+        fgL += fs.photoLab.l * fs.areaNorm;
+        fgA += fs.photoLab.a * fs.areaNorm;
+        fgB += fs.photoLab.b * fs.areaNorm;
+        fgW += fs.areaNorm;
+        fgPrimaryIds.add(findClosestColor(fs.photoLab, candidates).id);
+      }
+      const meanFgLab: Lab =
+        fgW > 0 ? { l: fgL / fgW, a: fgA / fgW, b: fgB / fgW } : { l: 50, a: 0, b: 0 };
+
+      // Score available colours by contrast from foreground + prefer luminous chromatic stained glass
+      const scoredBg = candidates
+        .map((clr) => {
+          const distFromFg = deltaE(clr.lab, meanFgLab);
+          const chroma = Math.hypot(clr.lab.a, clr.lab.b);
+          const chromaBonus = Math.min(22, chroma * 0.55);
+          const unusedBonus = fgPrimaryIds.has(clr.id) ? -6 : 16;
+          const luminosityBonus = clr.lab.l >= 42 && clr.lab.l <= 88 ? 10 : -10;
+          const finishBonus = clr.finish === 'opaque' ? -18 : 8;
+          return {
+            clr,
+            score:
+              distFromFg +
+              chromaBonus +
+              unusedBonus +
+              luminosityBonus +
+              finishBonus,
+          };
+        })
+        .sort((a, b) => b.score - a.score);
+
+      // Build a cohesive 3-colour stained-glass backdrop family:
+      // 1) Best contrasting luminous hero glass
+      // 2) Its closest harmonious luminous neighbour (analogous tone!)
+      // 3) The lightest translucent/clear highlight on the shelf
+      const heroBg = scoredBg[0]?.clr ?? candidates[0];
+      const harmoniousSecond = candidates
+        .filter((c) => c.id !== heroBg.id && c.finish !== 'opaque')
+        .sort((a, b) => {
+          const dA = deltaE(a.lab, heroBg.lab) - deltaE(a.lab, meanFgLab) * 0.35;
+          const dB = deltaE(b.lab, heroBg.lab) - deltaE(b.lab, meanFgLab) * 0.35;
+          return dA - dB;
+        })[0];
+      const lightAccent = [...candidates]
+        .filter((c) => c.id !== heroBg.id && c.id !== harmoniousSecond?.id)
+        .sort((a, b) => b.lab.l - a.lab.l)[0];
+
+      bgPool = [heroBg, harmoniousSecond, lightAccent].filter(
+        (c): c is ResinColor => Boolean(c)
+      );
+    }
+  }
+
   const assigned = new Map<number, string>();
   const rankedBySeg = new Map<number, Array<{ color: ResinColor; dE: number }>>();
 
   for (const seg of segments) {
-    const ranked = candidates
+    const pool =
+      seg.role === 'background' && backgroundColorMode !== 'photo'
+        ? bgPool
+        : candidates;
+
+    const ranked = pool
       .map((color) => ({ color, dE: deltaE(seg.photoLab, color.lab) }))
       .sort((a, b) => a.dE - b.dE);
+
     rankedBySeg.set(seg.id, ranked);
-    assigned.set(seg.id, ranked[0].color.id);
+
+    if (seg.role === 'background' && backgroundColorMode !== 'photo' && pool.length >= 2) {
+      // Smooth harmonious variation across geometric panes using lightness + gentle spatial rhythm
+      const idx =
+        Math.abs(
+          Math.round(seg.photoLab.l * 0.05 + seg.centroid[0] * 4 + seg.centroid[1] * 4)
+        ) % pool.length;
+      assigned.set(seg.id, pool[idx].id);
+    } else {
+      assigned.set(seg.id, ranked[0].color.id);
+    }
   }
 
   if (separateNeighbors && candidates.length >= 2) {
-    // Greedy pass ordered by area descending (keep big focal panes truest, vary secondary adjacent panes)
-    const ordered = [...segments].sort((a, b) => b.areaNorm - a.areaNorm);
+    // Process foreground first (keep focal features truest!), then background
+    const ordered = [...segments].sort((a, b) => {
+      const roleA = a.role === 'foreground' ? 1 : 0;
+      const roleB = b.role === 'foreground' ? 1 : 0;
+      if (roleA !== roleB) return roleB - roleA;
+      return b.areaNorm - a.areaNorm;
+    });
     const confirmed = new Set<number>();
 
     for (const seg of ordered) {
       const ranked = rankedBySeg.get(seg.id)!;
+      const currentId = assigned.get(seg.id) ?? ranked[0].color.id;
+      const bestColor = ranked[0].color;
       const bestDe = ranked[0].dE;
+
       const usedByNeighbors = new Set<string>();
       for (const nid of seg.neighbors) {
         if (confirmed.has(nid)) {
@@ -336,14 +457,33 @@ export function autoColorSegments(
         }
       }
 
-      if (usedByNeighbors.has(ranked[0].color.id)) {
-        // Look for an alternative colour within a tasteful perceptual delta (+18 deltaE)
-        const alt = ranked.find(
-          (item) =>
-            !usedByNeighbors.has(item.color.id) && item.dE <= bestDe + 18
-        );
-        if (alt) {
-          assigned.set(seg.id, alt.color.id);
+      if (usedByNeighbors.has(currentId)) {
+        if (seg.role === 'foreground') {
+          // Foreground must stay strictly faithful to the photo!
+          // Only allow switching to a very close, same-family tone (never jumping brown fur to blue/pink!)
+          const maxShift = seg.salience && seg.salience > 0.75 ? 4 : 7.5;
+          const alt = ranked.find((item) => {
+            if (usedByNeighbors.has(item.color.id)) return false;
+            if (item.dE > bestDe + maxShift) return false;
+            // Ensure chroma/hue similarity against the true photo colour (prevent neutral->blue/pink leaps)
+            const chromaDiff = Math.hypot(
+              item.color.lab.a - bestColor.lab.a,
+              item.color.lab.b - bestColor.lab.b
+            );
+            return chromaDiff <= 14;
+          });
+          if (alt) {
+            assigned.set(seg.id, alt.color.id);
+          }
+        } else {
+          const maxShift = backgroundColorMode !== 'photo' ? 999 : 18;
+          const alt = ranked.find(
+            (item) =>
+              !usedByNeighbors.has(item.color.id) && item.dE <= bestDe + maxShift
+          );
+          if (alt) {
+            assigned.set(seg.id, alt.color.id);
+          }
         }
       }
       confirmed.add(seg.id);
@@ -358,7 +498,8 @@ export function autoColorSegments(
 
 /**
  * Recommend the best `targetCount` subset of the user's palette that best represents
- * the current photo segments (greedy facility-location / area-weighted coverage).
+ * the current photo segments, weighting foreground subject panes higher so the main
+ * subject's key colours (eyes, coat, petals) are always prioritized!
  */
 export function suggestBestAvailableSubset(
   segments: Segment[],
@@ -369,10 +510,15 @@ export function suggestBestAvailableSubset(
     return palette.slice(0, targetCount).map((c) => c.id);
   }
   const k = Math.max(2, Math.min(targetCount, palette.length));
-  // Precompute distances seg x palette
   const dists = segments.map((seg) =>
     palette.map((c) => deltaE(seg.photoLab, c.lab))
   );
+  const segWeights = segments.map((seg) => {
+    const roleBoost = seg.role === 'foreground' ? 2.6 : 1.0;
+    const salienceBoost = seg.salience && seg.salience > 0.7 ? 1.8 : 1.0;
+    return (seg.areaNorm + 0.002) * roleBoost * salienceBoost;
+  });
+
   const chosenIndices: number[] = [];
   const currentBestDist = new Float64Array(segments.length).fill(Infinity);
 
@@ -385,7 +531,7 @@ export function suggestBestAvailableSubset(
       let totalErr = 0;
       for (let si = 0; si < segments.length; si++) {
         const d = Math.min(currentBestDist[si], dists[si][ci]);
-        totalErr += d * segments[si].areaNorm;
+        totalErr += d * segWeights[si];
       }
       if (totalErr < bestTotalError) {
         bestTotalError = totalErr;
@@ -408,7 +554,7 @@ export function suggestBestAvailableSubset(
 
 /**
  * Extract `targetCount` custom mixed resin colours directly from the photo's segments
- * using area-weighted K-means++ in RGB/Lab space.
+ * using foreground-weighted K-means++ in RGB/Lab space.
  */
 export function extractCustomPaletteFromSegments(
   segments: Segment[],
@@ -417,9 +563,11 @@ export function extractCustomPaletteFromSegments(
   if (segments.length === 0) return [];
   const k = Math.max(2, Math.min(targetCount, segments.length));
 
-  // K-means++ initialization
+  const segWeight = (s: Segment) =>
+    (s.areaNorm + 0.002) * (s.role === 'foreground' ? 2.5 : 1.0);
+
   const centers: RGB[] = [];
-  const sorted = [...segments].sort((a, b) => b.areaNorm - a.areaNorm);
+  const sorted = [...segments].sort((a, b) => segWeight(b) - segWeight(a));
   centers.push({ ...sorted[0].photoRgb });
 
   while (centers.length < k) {
@@ -434,7 +582,7 @@ export function extractCustomPaletteFromSegments(
           (seg.photoRgb.b - c.b) ** 2;
         if (d < minDist) minDist = d;
       }
-      const score = minDist * Math.sqrt(seg.areaNorm + 1e-6);
+      const score = minDist * Math.sqrt(segWeight(seg));
       if (score > maxScore) {
         maxScore = score;
         bestSeg = seg;
@@ -443,7 +591,6 @@ export function extractCustomPaletteFromSegments(
     centers.push({ ...bestSeg.photoRgb });
   }
 
-  // 10 iterations of weighted K-means
   for (let iter = 0; iter < 10; iter++) {
     const sumR = new Float64Array(k);
     const sumG = new Float64Array(k);
@@ -464,7 +611,7 @@ export function extractCustomPaletteFromSegments(
           bestIdx = i;
         }
       }
-      const w = seg.areaNorm + 1e-5;
+      const w = segWeight(seg);
       sumR[bestIdx] += seg.photoRgb.r * w;
       sumG[bestIdx] += seg.photoRgb.g * w;
       sumB[bestIdx] += seg.photoRgb.b * w;
@@ -482,7 +629,6 @@ export function extractCustomPaletteFromSegments(
     }
   }
 
-  // Sort nicely by hue / lightness
   const named = centers.map((rgb, idx) => {
     const hex = rgbToHex(rgb);
     const lab = rgbToLab(rgb);

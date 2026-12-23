@@ -965,6 +965,57 @@ input[type='range']::-webkit-slider-thumb:hover {
   border: 1px solid var(--border-hairline);
 }
 
+.segmented-2 {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 4px;
+  background: var(--bg-subtle);
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+}
+
+.subject-refine-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+}
+
+.btn-mask-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--ink-primary);
+  transition: all 0.14s ease;
+}
+
+.btn-mask-tool:hover {
+  background: var(--bg-hover);
+}
+
+.btn-mask-tool.active-fg {
+  background: #1b7f52;
+  border-color: #1b7f52;
+  color: #ffffff;
+}
+
+.btn-mask-tool.active-bg {
+  background: #c13b2a;
+  border-color: #c13b2a;
+  color: #ffffff;
+}
+
 .seg-opt {
   padding: 6px 4px;
   border: none;
@@ -1174,7 +1225,7 @@ input[type='range']::-webkit-slider-thumb:hover {
   left: 50%;
   transform: translateX(-50%);
   padding: 6px 14px;
-  background: rgba(29, 30, 32, 0.86);
+  background: rgba(29, 30, 32, 0.88);
   color: #ffffff;
   font-size: 0.76rem;
   font-weight: 500;
@@ -1182,6 +1233,31 @@ input[type='range']::-webkit-slider-thumb:hover {
   pointer-events: none;
   z-index: 9;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tool-whisper.interactive {
+  pointer-events: auto;
+  padding-right: 7px;
+}
+
+.whisper-done-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  border: none;
+  background: #ffffff;
+  color: var(--ink-primary);
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.whisper-done-btn:hover {
+  background: var(--accent-soft);
 }
 
 /* Contextual Selected Segment Inspector Bar */

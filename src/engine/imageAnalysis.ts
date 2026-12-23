@@ -13,7 +13,8 @@ export const SAMPLE_PHOTOS: SamplePhoto[] = [
     name: 'Kingfisher on Blossom',
     subtitle: 'Turquoise plumage & warm golden bokeh',
     url: './samples/kingfisher.jpg',
-    recommendedStyle: 'organic',
+    recommendedStyle: 'hybrid',
+    recommendedBgStyle: 'sunburst',
     recommendedFrame: 'arch',
   },
   {
@@ -21,7 +22,8 @@ export const SAMPLE_PHOTOS: SamplePhoto[] = [
     name: 'Alpine Sunset Lake',
     subtitle: 'Glacial teal water & golden mountain peaks',
     url: './samples/alpine-lake.jpg',
-    recommendedStyle: 'voronoi',
+    recommendedStyle: 'organic',
+    recommendedBgStyle: 'voronoi',
     recommendedFrame: 'rect',
   },
   {
@@ -29,7 +31,8 @@ export const SAMPLE_PHOTOS: SamplePhoto[] = [
     name: 'Crimson Poppies',
     subtitle: 'Vibrant petals against cobalt sky',
     url: './samples/poppy.jpg',
-    recommendedStyle: 'contour',
+    recommendedStyle: 'hybrid',
+    recommendedBgStyle: 'diamond',
     recommendedFrame: 'circle',
   },
 ];
